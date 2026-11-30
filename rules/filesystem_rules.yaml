@@ -1,0 +1,24 @@
+rules:
+  - id: FILE_001
+    name: Sensitive file access
+    description: Process attempted to open a sensitive system file
+    event_type: FILE_OPEN
+    severity: HIGH
+    enabled: true
+    conditions:
+      path_prefix:
+        - /etc/shadow
+        - /etc/ssh/
+    tags: [filesystem, sensitive-data]
+
+  - id: FILE_002
+    name: Temporary file access
+    description: Process attempted to open a file in a temporary directory
+    event_type: FILE_OPEN
+    severity: LOW
+    enabled: true
+    conditions:
+      path_prefix:
+        - /tmp/
+        - /var/tmp/
+    tags: [filesystem, temporary-file]

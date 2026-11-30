@@ -1,0 +1,29 @@
+# Original project documents
+*.pdf
+
+# Original extracted project
+/Cyber Project*/
+
+# macOS metadata
+.DS_Store
+__MACOSX/
+._*
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+*.skel.h
+vmlinux.h
+
+# Logs and sensitive files
+logs/
+*.log
+.env
+.env.*
+*.pem
+*.key
+
+# Editor settings
+.vscode/
