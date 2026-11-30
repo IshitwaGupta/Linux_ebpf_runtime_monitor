@@ -5,6 +5,8 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "event_processor.h"
+
 static void print_quoted(FILE *stream, const char *value, size_t length)
 {
     fputc('"', stream);
@@ -125,6 +127,48 @@ int mon_print_event(FILE *stream, const struct mon_decoded_event *event)
     case MON_EVENT_CRED_CHANGE:
         print_credential(stream, &event->wire.credential, flags);
         break;
+    }
+
+    return fputc('\n', stream) == EOF || ferror(stream) ? -1 : 0;
+}
+
+int mon_print_process_context(FILE *stream, const struct mon_enriched_event *event)
+{
+    const char *const status_names[] = {
+        [MON_PROCESS_UNIDENTIFIED] = "unidentified",
+        [MON_PROCESS_TRACKED] = "tracked",
+        [MON_PROCESS_STALE] = "stale",
+        [MON_PROCESS_UNAVAILABLE] = "unavailable",
+    };
+    const char *const lifecycle_names[] = {
+        [MON_PROCESS_LIFECYCLE_UNKNOWN] = "unknown",
+        [MON_PROCESS_ACTIVE] = "active",
+        [MON_PROCESS_LEADER_EXITED] = "leader-exited",
+    };
+    const struct mon_process_snapshot *subject = &event->process.subject;
+    const struct mon_process_snapshot *child = &event->process.child;
+    const struct mon_event_header *header = &event->event.header;
+
+    fprintf(stream, "Tracker id=%" PRIu64 " type=%s pid=%" PRIu32 " time_ns=%" PRIu64
+            " status=%s lifecycle=%s", event->id, mon_event_name(header->event_type),
+            header->pid, header->timestamp_ns, status_names[subject->status],
+            lifecycle_names[subject->lifecycle]);
+    if (subject->id.tgid)
+        fprintf(stream, " start_ns=%" PRIu64, subject->id.start_ns);
+    if (subject->parent.tgid)
+        fprintf(stream, " parent_pid=%" PRIu32 " parent_start_ns=%" PRIu64,
+                subject->parent.tgid, subject->parent.start_ns);
+    if (child->id.tgid)
+        fprintf(stream, " child_status=%s child_pid=%" PRIu32 " child_start_ns=%" PRIu64,
+                status_names[child->status], child->id.tgid, child->id.start_ns);
+    if (child->parent.tgid)
+        fprintf(stream, " child_parent_pid=%" PRIu32 " child_parent_start_ns=%" PRIu64,
+                child->parent.tgid, child->parent.start_ns);
+    if (subject->image_valid) {
+        fputs(" image=", stream);
+        print_quoted(stream, subject->image, subject->image_len);
+        if (subject->image_truncated)
+            fputs(" image_truncated=yes", stream);
     }
 
     return fputc('\n', stream) == EOF || ferror(stream) ? -1 : 0;

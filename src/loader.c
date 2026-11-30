@@ -19,7 +19,7 @@ static const struct program_spec {
     {"tp_btf/sched_process_exec", true, false},
     {"tp_btf/sched_process_fork", true, false},
     {"tp_btf/sched_process_exit", true, false},
-    {"tracepoint/syscalls/sys_enter_openat", false, false},
+    {"raw_tp/sys_enter", false, false},
     {"tracepoint/syscalls/sys_enter_openat2", false, true},
     {"tracepoint/syscalls/sys_enter_connect", false, false},
     {"tracepoint/syscalls/sys_enter_setuid", false, true},
@@ -144,13 +144,17 @@ int mon_loader_attach(struct mon_loader *loader)
     return 0;
 }
 
-void mon_loader_detach(struct mon_loader *loader)
+int mon_loader_detach(struct mon_loader *loader)
 {
+    int result = 0;
     while (loader->link_count) {
         int status = bpf_link__destroy(loader->links[--loader->link_count]);
-        if (status < 0)
+        if (status < 0) {
             fprintf(stderr, "Destroy BPF link failed: %s\n", strerror(-status));
+            result = -1;
+        }
     }
+    return result;
 }
 
 void mon_loader_report_stats(const struct mon_loader *loader)

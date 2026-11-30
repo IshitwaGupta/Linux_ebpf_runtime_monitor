@@ -21,7 +21,7 @@ struct mon_loader {
 int mon_loader_open(struct mon_loader *loader, const char *path, bool process_only);
 int mon_loader_load(struct mon_loader *loader, mon_u32 tgid);
 int mon_loader_attach(struct mon_loader *loader);
-void mon_loader_detach(struct mon_loader *loader);
+int mon_loader_detach(struct mon_loader *loader);
 void mon_loader_report_stats(const struct mon_loader *loader);
 void mon_loader_close(struct mon_loader *loader);
 

@@ -7,10 +7,13 @@
 #include "event_decoder.h"
 
 struct ring_buffer;
+struct mon_event_processor;
 
 struct mon_collector {
     struct ring_buffer *ring;
+    struct mon_event_processor *processor;
     FILE *output;
+    FILE *process_output;
     const volatile sig_atomic_t *stop_requested;
     mon_u32 pid_filter;
     mon_u64 records;

@@ -79,6 +79,7 @@ start_workload() {
     exec python3 - "$1" "$work" <<'PY'
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import time
@@ -87,6 +88,7 @@ scope, directory = sys.argv[1:]
 root = Path(directory)
 gate = root / f"{scope}.ready"
 abort = root / f"{scope}.abort"
+signal.alarm(15)
 deadline = time.monotonic() + 12
 while not gate.exists():
     if abort.exists() or time.monotonic() >= deadline:
@@ -102,11 +104,20 @@ if scope == "process":
     child = os.fork()
     if child == 0:
         os._exit(0)
-    os.waitpid(child, 0)
+    _, child_status = os.waitpid(child, 0)
+    if child_status != 0:
+        raise SystemExit("Fork fixture child failed")
     os.execve("/usr/bin/true", ["true"], os.environ)
 
-(root / "fixture.txt").read_text()
+directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    with os.fdopen(os.open("fixture.txt", os.O_RDONLY, dir_fd=directory_fd), "rb") as fixture:
+        if fixture.read() != b"harmless live telemetry fixture\n":
+            raise SystemExit("Unexpected contents in the fixture")
+finally:
+    os.close(directory_fd)
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+    server.settimeout(1)
     server.bind(("127.0.0.1", 0))
     server.listen(1)
     address = server.getsockname()
@@ -132,7 +143,7 @@ run_monitor() {
     # Run the workload interpreter directly so the output filter sees its TGID.
     printf '%s\n' "$workload_pid" > "$work/$scope.pid"
     sudo -n timeout --signal=TERM --kill-after=3s --preserve-status 8s \
-        "$daemon" --scope "$scope" --pid "$workload_pid" --verbose >"$events" 2>"$status" &
+        "$daemon" --scope "$scope" --pid "$workload_pid" --verbose --process-context >"$events" 2>"$status" &
     monitor_pid=$!
     for ((attempt = 0; attempt < 60; ++attempt)); do
         if grep -q "^Collecting scope=$scope " "$status"; then
@@ -161,6 +172,7 @@ run_monitor() {
     assert_event "$scope attached at least one hook" '^Attached ' "$status"
     assert_event "$scope collector reported zero malformed records and output errors" \
         '^Collector .*malformed=0 output_errors=0$' "$status"
+    assert_event "$scope cleanup completed after SIGTERM" '^Shutdown complete$' "$status"
 }
 
 # Starting Python with exec replaces the background shell, keeping $! as TGID.
@@ -168,12 +180,13 @@ run_monitor() {
 printf '%s\n' 'harmless live telemetry fixture' > "$work/fixture.txt"
 run_monitor process
 check_process_evidence "$work"
+python3 "$root/tests/integration_tests/check_tracker_evidence.py" "$work" process
 echo "Process live assertions passed. Starting all-events scope."
 
 run_monitor all
 all_events="$work/all.events"
 port="$(cat "$work/loopback.port")"
-assert_event "temporary fixture open" '^FILE_OPEN .*outcome=unknown .*fixture\.txt"$' "$all_events"
+assert_event "temporary fixture openat" '^FILE_OPEN .*operation=openat outcome=unknown .*path="fixture\.txt"$' "$all_events"
 assert_event "IPv4 loopback connection" \
     "^NETWORK_CONNECT .*outcome=unknown .*destination=127\.0\.0\.1:$port$" "$all_events"
 if grep -q '^Attached tracepoint/syscalls/sys_enter_setresuid$' "$work/all.status"; then
@@ -183,4 +196,5 @@ if grep -q '^Attached tracepoint/syscalls/sys_enter_setresuid$' "$work/all.statu
 else
     echo "SKIP credential sample: setresuid tracepoint unavailable"
 fi
+python3 "$root/tests/integration_tests/check_tracker_evidence.py" "$work" all
 echo "All available live assertions passed."

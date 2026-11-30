@@ -65,7 +65,7 @@ Each of the four BPF translation units includes [common.bpf.h](../bpf/common.bpf
 6. **Build the Bash CLI and assert system behavior.** Expose start, status, events, alerts, processes, report and stop through Bash over a documented local daemon interface. Keep it free of detection logic. Upgrade scripts to use private `mktemp` paths and traps, bounded waits, and a controlled loopback listener. Assert decoded fields, parent links, expected/non-expected alerts, persisted logs, error propagation and resource cleanup. Keep ordinary unit and workload tests unprivileged and request approval for runtime BPF tests. **Gate:** complete native-Linux demo, including coverage boundaries for attempts versus outcomes and all four domains.
 7. **Profile, benchmark and package evidence.** Use Valgrind Memcheck and heap profiling on offline fixtures/replay and record commands, peak heap and findings. Benchmark monitor-off workload baselines and monitor-on idle/normal/stress runs with repeated safe process churn, file opens and loopback bursts. Capture expected/observed counts, rings and downstream losses, CPU/RSS, event-to-receipt and receipt-to-alert latency distributions, sustained operation and TP/FP/FN against labeled fixtures. Use unprivileged process accounting where appropriate if perf is unavailable. Record host, clock, workload, run duration, ring size, rule set, observation variability and limits. Retest after tuning and validate on a representative 5.15 kernel. Publish setup, schema, coverage, testing and quick-start documentation. **Gate:** reproducible build, runtime evidence, clean shutdown, measured evaluation and final demonstration from the documented baseline.
 
-The proposal's six-week sequence remains a planning horizon. Steps 1–2 establish the first slice, steps 3–5 complete the core, and steps 6–7 verify presentation, reliability and evaluation. The next gate covers the uthash-backed process tracker and broader telemetry cases, including PID reuse, worker-thread transitions and hook-specific field validity.
+The proposal's six-week sequence remains a planning horizon. Steps 1–2 establish the first slice, steps 3–5 complete the core, and steps 6–7 verify presentation, reliability and evaluation. Milestone 3 implements the tracker and bounded enrichment history. The next work covers downstream dispatch, persistent JSON logging and broader live telemetry cases.
 
 ## Milestone 1 results
 
@@ -113,6 +113,31 @@ Both scopes reached readiness. The monitor and workload both returned zero in ea
 - The proposal names the per-syscall `sys_enter_execve` tracepoint. An earlier run attached that hook and recorded zero attempts, so the process assertion stopped the run. The exact kernel-side cause remains unverified. The replacement attaches `tp_btf/sys_enter`, the typed raw syscall-entry tracepoint, and filters the syscall number and ABI to native `execve`. `sched_process_exec` still records image replacement. Existing wire IDs and layouts are preserved. [Kernel raw syscall tracepoint](https://raw.githubusercontent.com/torvalds/linux/v7.0/include/trace/events/syscalls.h)
 
 The fresh offline review build and Release build each passed all nine CTests. The compile wrapper passed both ELF checks. The evidence checker passed on the completed capture. `openat2` and the other credential hooks attached in this run but had no targeted fixture samples. IPv6, compat or `execveat` attempts, worker-thread transitions, sustained loss and performance, other kernel versions and AArch64 remain outside the verified scope. See the [execution instructions](setup.md#live-collection).
+
+## Milestone 3 results
+
+Validated events flow through the processor before the terminal TGID filter. The uthash tracker keeps the newest observed generation per host TGID, identified by the group-leader start time. An explicit fork edge requires evidence of the real parent. Later parent observations can resolve a numeric PPID when the matching parent generation predates the child and was observed at or after the relationship timestamp. Children retain the resolved parent key across PID reuse. Leader exit remains advisory and later activity can restore active status.
+
+Defaults are 4,096 PID entries, 4,096 enriched history records, five minutes of idle retention and a five-second reordering window. The tracker evicts the least recently observed state at capacity. Records beyond the reordering window or older than a known PID generation keep their wire data in history with stale context. Eviction also sets a conservative admission floor for absent TGIDs so that sufficiently old events cannot recreate removed state. Delayed snapshots suppress newer metadata. Historical metadata that has already been replaced can therefore be unavailable.
+
+The [processor interface](../src/event_processor.h) exposes stable arrival-order IDs, copy-out history and generation-based process and child lookups for correlation and detection. IDs are scoped to one daemon lifetime. The ring overwrites its oldest events and history ends with the process. Enrichment is observational and uses captured data. Processes first seen after startup are seeded by a valid event.
+
+Default and Release builds each passed 11 offline tests. Valgrind Memcheck covered the ABI, decoder, tracker, processor, linked-object check and daemon ELF preflight with zero reported errors and no leaks.
+
+The first Milestone 3 live run passed the process tracker assertions. All-events scope reported 1,812 decoded records, including 1,561 file records system-wide, with zero ring drops, malformed records and output errors. The target TGID emitted connect, credential and exit records, and no file records. The file assertion therefore failed before the all-events tracker assertions ran. The earlier Milestone 2 run had captured the target fixture open. The telemetry gap is upstream of the display and enrichment path. The exact kernel-side reason the named hook missed those calls remains unverified.
+
+Native `openat` now uses `raw_tp/sys_enter` in place of the proposal's named `sys_enter_openat`. The program filters by native syscall number and ABI, then reads the four arguments from syscall registers with CO-RE. The fixture opens a relative path via a directory FD. The wire layout and unknown-outcome label are preserved. `openat2` retains its named hook. See the [filesystem coverage limits](event_schema.md#event-payloads).
+
+The repeat smoke run passed on x86-64 Ubuntu Linux `7.0.0-44-generic` on 30 November 2026.
+
+| Scope | Attached | Decoded | Emitted | Filtered | FILE_OPEN read failures |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Process | 4 | 247 | 5 | 242 | 0 |
+| All events | 13 | 3295 | 8 | 3287 | 13 |
+
+Both monitors and workloads exited zero and the cleanup markers were present. Kernel submissions matched decoded counts and both scopes reported zero ring drops, malformed records and output errors. The five process contexts verified stable ancestry, identity and image enrichment through leader exit. The eight all-events contexts covered five file records, including the fixture's exact relative `openat` path, plus IPv4 connect, unchanged-ID `setresuid` and leader exit. All displayed workload records were free of read-failure markers. The aggregate file read-failure counter covers both argument-read failures before reservation and submitted records with failed reads.
+
+A fresh unprivileged review build also passed all 11 CTests. See the [integration runbook](../tests/integration_tests/README.md#process-tracker-smoke-test).
 
 ## Optional Version 2 incident response
 

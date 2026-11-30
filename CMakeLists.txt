@@ -12,6 +12,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf>=0.8)
+find_path(UTHASH_INCLUDE_DIR NAMES uthash.h REQUIRED)
 find_program(BPF_CLANG NAMES clang REQUIRED)
 find_program(BPFTOOL NAMES bpftool REQUIRED)
 
@@ -85,9 +86,12 @@ add_library(monitor_userspace STATIC
     src/loader.c
     src/collector.c
     src/event_decoder.c
+    src/event_processor.c
+    src/process_tracker.c
     src/terminal.c
 )
 target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(monitor_userspace SYSTEM PRIVATE "${UTHASH_INCLUDE_DIR}")
 target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
 
 add_executable(runtime-monitor src/main.c)
@@ -106,17 +110,23 @@ if(BUILD_TESTING)
 
     add_executable(test_event_abi tests/unit_tests/test_event_abi.c)
     add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
+    add_executable(test_process_tracker tests/unit_tests/test_process_tracker.c)
+    add_executable(test_event_processor tests/unit_tests/test_event_processor.c)
     add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
-    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_bpf_object)
+    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_process_tracker test_event_processor test_bpf_object)
         target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
     endforeach()
     target_link_libraries(test_bpf_object PRIVATE PkgConfig::LIBBPF)
     target_link_libraries(test_event_decoder PRIVATE monitor_userspace)
+    target_link_libraries(test_process_tracker PRIVATE monitor_userspace)
+    target_link_libraries(test_event_processor PRIVATE monitor_userspace)
     add_dependencies(test_bpf_object monitor_bpf)
 
     add_test(NAME event_abi COMMAND test_event_abi)
     add_test(NAME event_decoder COMMAND test_event_decoder)
+    add_test(NAME process_tracker COMMAND test_process_tracker)
+    add_test(NAME event_processor COMMAND test_event_processor)
     add_test(NAME daemon_help COMMAND runtime-monitor --help)
     add_test(NAME daemon_check_process COMMAND runtime-monitor --check-object --scope process)
     add_test(NAME daemon_check_all COMMAND runtime-monitor --check-object --scope all)

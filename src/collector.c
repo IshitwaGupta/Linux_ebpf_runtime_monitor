@@ -6,6 +6,7 @@
 
 #include <bpf/libbpf.h>
 
+#include "event_processor.h"
 #include "terminal.h"
 
 int mon_collector_record(void *context, void *data, size_t size)
@@ -22,6 +23,13 @@ int mon_collector_record(void *context, void *data, size_t size)
     }
 
     ++collector->accepted[event.header.event_type];
+    /* The TGID display filter must not hide parents or children from tracking. */
+    mon_event_id id = 0;
+    if (collector->processor) {
+        id = mon_event_processor_record(collector->processor, &event, NULL);
+        if (!id)
+            return -EOVERFLOW;
+    }
     if (collector->pid_filter && event.header.pid != collector->pid_filter) {
         ++collector->filtered;
         return 0;
@@ -29,6 +37,14 @@ int mon_collector_record(void *context, void *data, size_t size)
     if (mon_print_event(collector->output, &event) < 0) {
         ++collector->output_errors;
         return -EIO;
+    }
+    if (collector->process_output) {
+        struct mon_enriched_event stored;
+        if (!collector->processor || !mon_event_processor_get(collector->processor, id, &stored) ||
+            mon_print_process_context(collector->process_output, &stored) < 0) {
+            ++collector->output_errors;
+            return -EIO;
+        }
     }
 
     ++collector->emitted;

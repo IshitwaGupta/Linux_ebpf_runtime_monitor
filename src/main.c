@@ -8,11 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <bpf/libbpf.h>
 
 #include "collector.h"
+#include "event_processor.h"
 #include "loader.h"
 
 #ifndef MON_DEFAULT_BPF_OBJECT
@@ -24,11 +26,20 @@ struct options {
     mon_u32 pid_filter;
     bool process_only;
     bool check_object;
+    bool process_context;
     bool verbose;
 };
 
 static volatile sig_atomic_t stop_requested;
 static bool verbose_libbpf;
+static const struct mon_event_processor_config processor_config = {
+    .tracker = {
+        .capacity = 4096,
+        .idle_ttl_ns = UINT64_C(300000000000),
+        .reorder_window_ns = UINT64_C(5000000000),
+    },
+    .history_capacity = 4096,
+};
 
 static void request_stop(int signum)
 {
@@ -60,8 +71,9 @@ static int log_libbpf(enum libbpf_print_level level, const char *format, va_list
 static void usage(FILE *stream, const char *program)
 {
     fprintf(stream, "Usage: %s [--object PATH] [--scope process|all] [--pid TGID]\n"
-            "       [--check-object] [--verbose] [--help]\n"
+            "       [--check-object] [--process-context] [--verbose] [--help]\n"
             "Default scope: process. --pid filters terminal output by host TGID.\n"
+            "--process-context prints retained context for displayed events to stderr.\n"
             "--check-object validates the ELF without BPF load or attachment.\n", program);
 }
 
@@ -87,6 +99,8 @@ static int parse_options(int argc, char **argv, struct options *options)
             return 1;
         if (strcmp(arg, "--verbose") == 0) {
             options->verbose = true;
+        } else if (strcmp(arg, "--process-context") == 0) {
+            options->process_context = true;
         } else if (strcmp(arg, "--check-object") == 0) {
             options->check_object = true;
         } else if (strcmp(arg, "--object") == 0 && i + 1 < argc && argv[i + 1][0]) {
@@ -114,6 +128,10 @@ static int collect_until_stopped(struct mon_collector *collector)
             fprintf(stderr, "Poll ring buffer failed: %s (%d)\n", strerror(-status), status);
             return -1;
         }
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+            mon_event_processor_advance(collector->processor,
+                (mon_u64)now.tv_sec * UINT64_C(1000000000) + (mon_u64)now.tv_nsec);
     }
     return 0;
 }
@@ -130,6 +148,7 @@ int main(int argc, char **argv)
     struct mon_loader loader = {0};
     struct mon_collector collector = {
         .output = stdout, .pid_filter = options.pid_filter, .stop_requested = &stop_requested,
+        .process_output = options.process_context ? stderr : NULL,
     };
     int exit_status = EXIT_FAILURE;
     bool collecting = false;
@@ -147,6 +166,11 @@ int main(int argc, char **argv)
 
     if (install_signal_handlers() < 0)
         goto cleanup;
+    collector.processor = mon_event_processor_create(processor_config);
+    if (!collector.processor) {
+        fputs("Could not allocate process tracker or event history\n", stderr);
+        goto cleanup;
+    }
     if (setvbuf(stdout, NULL, _IOLBF, 0) != 0) {
         fputs("Could not enable line buffering for event output\n", stderr);
         goto cleanup;
@@ -169,7 +193,8 @@ int main(int argc, char **argv)
         exit_status = EXIT_SUCCESS;
 
 cleanup:
-    mon_loader_detach(&loader);
+    if (mon_loader_detach(&loader) < 0)
+        exit_status = EXIT_FAILURE;
     if (collecting && exit_status == EXIT_SUCCESS) {
         int status = mon_collector_drain(&collector);
         if (status < 0 || fflush(stdout) == EOF) {
@@ -182,6 +207,9 @@ cleanup:
         mon_loader_report_stats(&loader);
     }
     mon_collector_close(&collector);
+    mon_event_processor_destroy(collector.processor);
     mon_loader_close(&loader);
+    if (options.process_context && collecting && exit_status == EXIT_SUCCESS)
+        fputs("Shutdown complete\n", stderr);
     return exit_status;
 }

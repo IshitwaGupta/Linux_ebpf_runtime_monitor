@@ -122,5 +122,6 @@ enum mon_decode_status mon_decode_event(const void *data, size_t size,
 
     event->header = header;
     memcpy(&event->wire, data, size);
+    memset((unsigned char *)&event->wire + size, 0, sizeof(event->wire) - size);
     return valid_payload(event) ? MON_DECODE_OK : MON_DECODE_PAYLOAD;
 }

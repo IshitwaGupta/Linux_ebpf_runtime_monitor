@@ -10,7 +10,7 @@ export LC_ALL=C
     }
     /^Relocation section / {
         section = $3
-        program = section ~ /^\047\.rela?(tp_btf\/|tracepoint\/)/
+        program = section ~ /^\047\.rela?(tp_btf\/|raw_tp\/|tracepoint\/)/
         if (program)
             sections[section] = 1
     }

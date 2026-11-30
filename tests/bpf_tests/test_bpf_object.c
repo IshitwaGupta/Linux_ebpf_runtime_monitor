@@ -56,7 +56,7 @@ static int check_programs(const struct bpf_object *object)
         "tp_btf/sched_process_exec",
         "tp_btf/sched_process_fork",
         "tp_btf/sched_process_exit",
-        "tracepoint/syscalls/sys_enter_openat",
+        "raw_tp/sys_enter",
         "tracepoint/syscalls/sys_enter_openat2",
         "tracepoint/syscalls/sys_enter_connect",
         "tracepoint/syscalls/sys_enter_setuid",

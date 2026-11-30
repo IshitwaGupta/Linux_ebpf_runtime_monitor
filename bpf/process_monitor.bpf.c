@@ -24,37 +24,7 @@
 
 #include "common.bpf.h"
 
-#if defined(__TARGET_ARCH_x86)
-/* Native x86-64 syscall table and thread_info's TS_COMPAT flag. */
-#define MON_NR_EXECVE 59
-#define MON_EXECVE_FILENAME_REG di
-#define MON_TS_COMPAT 0x0002
-
-static __always_inline bool mon_native_syscall(struct pt_regs *regs)
-{
-	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-	unsigned int status;
-
-	(void)regs;
-	return !BPF_CORE_READ_INTO(&status, task, thread_info.status) &&
-	       !(status & MON_TS_COMPAT);
-}
-#elif defined(__TARGET_ARCH_arm64)
-/* Native AArch64 syscall table and PSR_MODE32_BIT. */
-#define MON_NR_EXECVE 221
-#define MON_EXECVE_FILENAME_REG orig_x0
-#define MON_PSR_MODE32_BIT 0x10
-
-static __always_inline bool mon_native_syscall(struct pt_regs *regs)
-{
-	unsigned long pstate;
-
-	return !BPF_CORE_READ_INTO(&pstate, regs, pstate) &&
-	       !(pstate & MON_PSR_MODE32_BIT);
-}
-#else
-#error Unsupported architecture for native execve tracing
-#endif
+#include "native_syscall.bpf.h"
 
 SEC("tp_btf/sys_enter")
 int BPF_PROG(handle_sys_enter_execve, struct pt_regs *regs, long id)
@@ -69,7 +39,7 @@ int BPF_PROG(handle_sys_enter_execve, struct pt_regs *regs, long id)
 	if (!e)
 		return 0;
 
-	if (!BPF_CORE_READ_INTO(&filename, regs, MON_EXECVE_FILENAME_REG))
+	if (!BPF_CORE_READ_INTO(&filename, regs, MON_SYSCALL_ARG1_REG))
 		e->path_len = mon_copy_str(e->path, (const void *)filename, 1,
 					   &e->hdr.flags);
 	else
