@@ -1,0 +1,187 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <inttypes.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <bpf/libbpf.h>
+
+#include "collector.h"
+#include "loader.h"
+
+#ifndef MON_DEFAULT_BPF_OBJECT
+#define MON_DEFAULT_BPF_OBJECT "build/bpf/monitor.bpf.o"
+#endif
+
+struct options {
+    const char *object;
+    mon_u32 pid_filter;
+    bool process_only;
+    bool check_object;
+    bool verbose;
+};
+
+static volatile sig_atomic_t stop_requested;
+static bool verbose_libbpf;
+
+static void request_stop(int signum)
+{
+    (void)signum;
+    stop_requested = 1;
+}
+
+static int install_signal_handlers(void)
+{
+    struct sigaction action = {.sa_handler = request_stop};
+    struct sigaction ignore = {.sa_handler = SIG_IGN};
+
+    if (sigemptyset(&action.sa_mask) < 0 || sigemptyset(&ignore.sa_mask) < 0 ||
+        sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGTERM, &action, NULL) < 0 ||
+        sigaction(SIGPIPE, &ignore, NULL) < 0) {
+        perror("Install signal handlers");
+        return -1;
+    }
+    return 0;
+}
+
+static int log_libbpf(enum libbpf_print_level level, const char *format, va_list args)
+{
+    if (level == LIBBPF_DEBUG && !verbose_libbpf)
+        return 0;
+    return vfprintf(stderr, format, args);
+}
+
+static void usage(FILE *stream, const char *program)
+{
+    fprintf(stream, "Usage: %s [--object PATH] [--scope process|all] [--pid TGID]\n"
+            "       [--check-object] [--verbose] [--help]\n"
+            "Default scope: process. --pid filters terminal output by host TGID.\n"
+            "--check-object validates the ELF without BPF load or attachment.\n", program);
+}
+
+static bool parse_pid(const char *text, mon_u32 *pid)
+{
+    if (!text[0] || text[strspn(text, "0123456789")])
+        return false;
+
+    errno = 0;
+    uintmax_t value = strtoumax(text, NULL, 10);
+    if (errno || !value || value > UINT32_MAX)
+        return false;
+    *pid = (mon_u32)value;
+    return true;
+}
+
+/* 1 prints help, 0 runs the monitor, and -1 indicates an invalid invocation. */
+static int parse_options(int argc, char **argv, struct options *options)
+{
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--help") == 0)
+            return 1;
+        if (strcmp(arg, "--verbose") == 0) {
+            options->verbose = true;
+        } else if (strcmp(arg, "--check-object") == 0) {
+            options->check_object = true;
+        } else if (strcmp(arg, "--object") == 0 && i + 1 < argc && argv[i + 1][0]) {
+            options->object = argv[++i];
+        } else if (strcmp(arg, "--scope") == 0 && i + 1 < argc) {
+            const char *scope = argv[++i];
+            if (strcmp(scope, "process") != 0 && strcmp(scope, "all") != 0)
+                return -1;
+            options->process_only = strcmp(scope, "process") == 0;
+        } else if (strcmp(arg, "--pid") == 0 && i + 1 < argc) {
+            if (!parse_pid(argv[++i], &options->pid_filter))
+                return -1;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int collect_until_stopped(struct mon_collector *collector)
+{
+    while (!stop_requested) {
+        int status = mon_collector_poll(collector, 250);
+        if (status < 0 && status != -EINTR) {
+            fprintf(stderr, "Poll ring buffer failed: %s (%d)\n", strerror(-status), status);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct options options = {.object = MON_DEFAULT_BPF_OBJECT, .process_only = true};
+    int parsed = parse_options(argc, argv, &options);
+    if (parsed != 0) {
+        usage(parsed < 0 ? stderr : stdout, argv[0]);
+        return parsed < 0 ? 2 : 0;
+    }
+
+    struct mon_loader loader = {0};
+    struct mon_collector collector = {
+        .output = stdout, .pid_filter = options.pid_filter, .stop_requested = &stop_requested,
+    };
+    int exit_status = EXIT_FAILURE;
+    bool collecting = false;
+
+    verbose_libbpf = options.verbose;
+    libbpf_set_print(log_libbpf);
+    if (mon_loader_open(&loader, options.object, options.process_only) < 0)
+        goto cleanup;
+
+    if (options.check_object) {
+        printf("BPF object checks passed (scope=%s)\n", options.process_only ? "process" : "all");
+        exit_status = EXIT_SUCCESS;
+        goto cleanup;
+    }
+
+    if (install_signal_handlers() < 0)
+        goto cleanup;
+    if (setvbuf(stdout, NULL, _IOLBF, 0) != 0) {
+        fputs("Could not enable line buffering for event output\n", stderr);
+        goto cleanup;
+    }
+    if (mon_loader_load(&loader, (mon_u32)getpid()) < 0 ||
+        mon_collector_open(&collector, bpf_map__fd(loader.events)) < 0)
+        goto cleanup;
+
+    if (stop_requested) {
+        exit_status = EXIT_SUCCESS;
+        goto cleanup;
+    }
+    if (mon_loader_attach(&loader) < 0)
+        goto cleanup;
+
+    collecting = true;
+    fprintf(stderr, "Collecting scope=%s hooks=%u\n",
+            options.process_only ? "process" : "all", loader.link_count);
+    if (collect_until_stopped(&collector) == 0)
+        exit_status = EXIT_SUCCESS;
+
+cleanup:
+    mon_loader_detach(&loader);
+    if (collecting && exit_status == EXIT_SUCCESS) {
+        int status = mon_collector_drain(&collector);
+        if (status < 0 || fflush(stdout) == EOF) {
+            fputs("Could not drain or flush remaining events\n", stderr);
+            exit_status = EXIT_FAILURE;
+        }
+    }
+    if (collecting) {
+        mon_collector_report(&collector);
+        mon_loader_report_stats(&loader);
+    }
+    mon_collector_close(&collector);
+    mon_loader_close(&loader);
+    return exit_status;
+}

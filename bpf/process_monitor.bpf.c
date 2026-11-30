@@ -1,6 +1,6 @@
-// process_monitor.bpf.c - process lifecycle telemetry (exec / fork / exit)
+// process_monitor.bpf.c - exec attempts and process lifecycle telemetry
 //
-// Hooks: tp_btf/sched_process_exec, tp_btf/sched_process_fork,
+// Hooks: tp_btf/sys_enter (native execve), tp_btf/sched_process_exec, tp_btf/sched_process_fork,
 //        tp_btf/sched_process_exit
 //
 // tp_btf = BTF-enabled tracepoints: arguments arrive as typed, trusted kernel
@@ -23,6 +23,60 @@
 // MORE, which is why exit declares only `p` and fits both shapes.
 
 #include "common.bpf.h"
+
+#if defined(__TARGET_ARCH_x86)
+/* Native x86-64 syscall table and thread_info's TS_COMPAT flag. */
+#define MON_NR_EXECVE 59
+#define MON_EXECVE_FILENAME_REG di
+#define MON_TS_COMPAT 0x0002
+
+static __always_inline bool mon_native_syscall(struct pt_regs *regs)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	unsigned int status;
+
+	(void)regs;
+	return !BPF_CORE_READ_INTO(&status, task, thread_info.status) &&
+	       !(status & MON_TS_COMPAT);
+}
+#elif defined(__TARGET_ARCH_arm64)
+/* Native AArch64 syscall table and PSR_MODE32_BIT. */
+#define MON_NR_EXECVE 221
+#define MON_EXECVE_FILENAME_REG orig_x0
+#define MON_PSR_MODE32_BIT 0x10
+
+static __always_inline bool mon_native_syscall(struct pt_regs *regs)
+{
+	unsigned long pstate;
+
+	return !BPF_CORE_READ_INTO(&pstate, regs, pstate) &&
+	       !(pstate & MON_PSR_MODE32_BIT);
+}
+#else
+#error Unsupported architecture for native execve tracing
+#endif
+
+SEC("tp_btf/sys_enter")
+int BPF_PROG(handle_sys_enter_execve, struct pt_regs *regs, long id)
+{
+	struct mon_process_exec_attempt_event *e;
+	unsigned long filename;
+
+	if (id != MON_NR_EXECVE || !mon_native_syscall(regs) || mon_ignore_self())
+		return 0;
+
+	e = mon_reserve(MON_EVENT_PROCESS_EXEC_ATTEMPT, sizeof(*e));
+	if (!e)
+		return 0;
+
+	if (!BPF_CORE_READ_INTO(&filename, regs, MON_EXECVE_FILENAME_REG))
+		e->path_len = mon_copy_str(e->path, (const void *)filename, 1,
+					   &e->hdr.flags);
+	else
+		e->hdr.flags |= MON_FLAG_READ_FAILED;
+	mon_submit(e, MON_EVENT_PROCESS_EXEC_ATTEMPT);
+	return 0;
+}
 
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(handle_sched_process_exec, struct task_struct *p, pid_t old_pid,

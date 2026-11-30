@@ -5,7 +5,8 @@
 
 _Static_assert(MON_SCHEMA_VERSION == 2, "unexpected wire version");
 _Static_assert(MON_EVENT_PROCESS_EXEC == 1 && MON_EVENT_PROCESS_FORK == 2 &&
-               MON_EVENT_PROCESS_EXIT == 3 && MON_EVENT_FILE_OPEN == 10 &&
+               MON_EVENT_PROCESS_EXIT == 3 && MON_EVENT_PROCESS_EXEC_ATTEMPT == 4 &&
+               MON_EVENT_FILE_OPEN == 10 &&
                MON_EVENT_NET_CONNECT == 20 && MON_EVENT_CRED_CHANGE == 30,
                "existing event IDs must stay stable");
 _Static_assert(MON_EVENT_TYPE_MAX == 40, "stats must fit the reserved event IDs");

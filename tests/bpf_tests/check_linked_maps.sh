@@ -32,12 +32,12 @@ export LC_ALL=C
                 }
             }
         }
-        if (count != 12) {
-            print "Expected 12 program relocation sections, found " count + 0 > "/dev/stderr"
+        if (count != 13) {
+            print "Expected 13 program relocation sections, found " count + 0 > "/dev/stderr"
             failed = 1
         }
         if (failed)
             exit 1
-        print "12 program sections reference the same three shared map symbols"
+        print "13 program sections reference the same three shared map symbols"
     }
 '

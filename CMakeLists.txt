@@ -11,7 +11,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf)
+pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf>=0.8)
 find_program(BPF_CLANG NAMES clang REQUIRED)
 find_program(BPFTOOL NAMES bpftool REQUIRED)
 
@@ -81,21 +81,50 @@ add_custom_command(
 )
 add_custom_target(monitor_bpf ALL DEPENDS "${linked_bpf_object}")
 
+add_library(monitor_userspace STATIC
+    src/loader.c
+    src/collector.c
+    src/event_decoder.c
+    src/terminal.c
+)
+target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
+
+add_executable(runtime-monitor src/main.c)
+target_link_libraries(runtime-monitor PRIVATE monitor_userspace)
+target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
+add_dependencies(runtime-monitor monitor_bpf)
+
+foreach(target IN ITEMS monitor_userspace runtime-monitor)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+endforeach()
+
 include(CTest)
 if(BUILD_TESTING)
     find_program(BASH_EXECUTABLE NAMES bash REQUIRED)
     find_program(LLVM_READELF NAMES llvm-readelf REQUIRED)
 
     add_executable(test_event_abi tests/unit_tests/test_event_abi.c)
+    add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
     add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
-    foreach(test_target IN ITEMS test_event_abi test_bpf_object)
+    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_bpf_object)
         target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
     endforeach()
     target_link_libraries(test_bpf_object PRIVATE PkgConfig::LIBBPF)
+    target_link_libraries(test_event_decoder PRIVATE monitor_userspace)
     add_dependencies(test_bpf_object monitor_bpf)
 
     add_test(NAME event_abi COMMAND test_event_abi)
+    add_test(NAME event_decoder COMMAND test_event_decoder)
+    add_test(NAME daemon_help COMMAND runtime-monitor --help)
+    add_test(NAME daemon_check_process COMMAND runtime-monitor --check-object --scope process)
+    add_test(NAME daemon_check_all COMMAND runtime-monitor --check-object --scope all)
+    add_test(NAME daemon_missing_object COMMAND runtime-monitor --check-object
+             --object "${CMAKE_CURRENT_BINARY_DIR}/absent.bpf.o")
+    add_test(NAME daemon_rejects_standalone COMMAND runtime-monitor --check-object
+             --object "${bpf_output_dir}/process_monitor.bpf.o")
+    set_tests_properties(daemon_missing_object daemon_rejects_standalone PROPERTIES WILL_FAIL TRUE)
     add_test(NAME bpf_object COMMAND test_bpf_object "${linked_bpf_object}")
     add_test(NAME bpf_map_relocations
              COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bpf_tests/check_linked_maps.sh"

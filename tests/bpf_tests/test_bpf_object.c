@@ -52,6 +52,7 @@ static int check_maps(const struct bpf_object *object)
 static int check_programs(const struct bpf_object *object)
 {
     const char *const expected[] = {
+        "tp_btf/sys_enter",
         "tp_btf/sched_process_exec",
         "tp_btf/sched_process_fork",
         "tp_btf/sched_process_exit",
@@ -112,6 +113,6 @@ int main(int argc, char **argv)
     status = check_maps(object) || check_programs(object);
     bpf_object__close(object);
     if (status == 0)
-        puts("libbpf opened an ELF containing the 12 expected programs and 3 maps");
+        puts("libbpf opened an ELF containing the 13 expected programs and 3 maps");
     return status;
 }

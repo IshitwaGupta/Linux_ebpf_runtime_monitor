@@ -1,6 +1,6 @@
 # Event wire schema
 
-The canonical definitions are [event.h](../include/shared/event.h) and [event_types.h](../include/shared/event_types.h). **Schema version 2** identifies this wire format. **Product Version 1** remains an observational monitor. Schema 2 changes the process generation, validity flags, fork and file payload layouts, and statistics array bound relative to the draft schema. Wire event IDs are stable.
+The canonical definitions are [event.h](../include/shared/event.h) and [event_types.h](../include/shared/event_types.h). **Schema version 2** identifies this wire format. **Product Version 1** remains an observational monitor. Schema 2 changes the process generation, validity flags, fork and file payload layouts, and statistics array bound relative to the draft schema. Milestone 2 adds event ID 4 without changing existing records. Older consumers encountering ID 4 should reject the record as unknown.
 
 ## Record and identity contract
 
@@ -14,14 +14,17 @@ Use `(pid, start_time_ns)` as a boot-scoped process key only when `MON_FLAG_STAR
 
 | ID | Record | Bytes | Meaning and validity |
 | --- | --- | ---: | --- |
-| 1 | `PROCESS_EXEC` | 328 | Successful image replacement from `sched_process_exec`, with pre-exec TID and optional raw filename. The proposed `sys_enter_execve` attempt has no producer yet. |
+| 1 | `PROCESS_EXEC` | 328 | Successful image replacement from `sched_process_exec`, with pre-exec TID and optional raw filename. |
 | 2 | `PROCESS_FORK` | 96 | Process creation from `sched_process_fork`, with creator TGID/TID and a child TGID. The creator is also the header subject. `CHILD_ID_VALID` covers the child identity including TID and generation. `CHILD_PPID_VALID` independently covers the child's real-parent TGID, which can differ from the creator. Thread creation within the same TGID is filtered. |
 | 3 | `PROCESS_EXIT` | 72 | Exit of the group leader task. `EXIT_CODE_VALID` covers the raw wait-status value. An exit during non-leader exec or while other threads remain is possible. The tracker should treat this as an advisory lifecycle event and avoid deleting the whole generation based on it alone. The producer consumes only the first tracepoint argument so it can build against both scheduler prototype shapes. |
+| 4 | `PROCESS_EXEC_ATTEMPT` | 328 | `tp_btf/sys_enter` filtered to native `execve`, including failed calls. Compat exec and `execveat` attempts are outside this hook's coverage. The header describes the calling task before image replacement. The path length is at byte 64 and the optional raw path is at byte 72. No arguments, environment, or syscall result are collected. |
 | 10 | `FILE_OPEN` | 360 | `openat` or `openat2` attempt, with dirfd, raw path, and 64-bit flags, mode and resolve values. Each has its own validity flag. `resolve` is available only with `openat2`. Its fields are bounded by the declared `open_how` size. Interpret mode when applicable to `O_CREAT` or `O_TMPFILE`. Result validity is reserved. Relative paths, symlinks and legacy syscalls limit coverage. |
 | 20 | `NETWORK_CONNECT` | 96 | IPv4 or IPv6 connect attempt, with family, fd, caller length and attempt semantics. With `ENDPOINT_VALID`, the destination port is host-order and the 16-byte field holds the four IPv4 bytes or all 16 IPv6 bytes. A short read, failed read or inconsistent family snapshot leaves the endpoint unavailable. Transport protocol, IPv6 scope, source address, and connection outcome are unavailable. |
 | 30 | `CREDENTIAL_CHANGE` | 96 | UID/GID syscall-entry request, with operation and argument count. For re/res operations, `0xffffffff` means unchanged. `OLD_IDS_VALID` covers the pair of pre-call effective IDs. The event describes a request, even if the syscall later fails. |
 
-A future decoder must check the callback's length before reading the header, validate the version, type and exact size before accessing the payload, and reject invalid length or payload combinations. Publish event and alert JSON with its own documented format.
+The decoder checks the callback's length before reading the header, validates the version, type and exact size before copying the payload, and rejects invalid strings and payload combinations. It copies records out of the callback buffer and counts rejection reasons. The monitor treats exec attempts and image replacements as distinct records. It does not pair them, and it covers `execveat` only when a successful image replacement reaches the scheduler hook.
+
+The original proposal calls for the named per-syscall `sys_enter_execve` tracepoint. This build attaches the generic typed raw `tp_btf/sys_enter` tracepoint, then filters its syscall number and ABI to native `execve`. The mechanism produces an entry observation with unknown outcome. The separate `sched_process_exec` record means the image was replaced.
 
 ## Shared maps and counters
 

@@ -71,6 +71,15 @@ struct mon_process_exec_event {
 	                          /* relative or a script path. NOT canonicalised.     */
 };
 
+/* Native execve entry. Header describes the calling task before image replacement. */
+struct mon_process_exec_attempt_event {
+	struct mon_event_header hdr;
+	mon_u16 path_len;
+	mon_u16 _pad0;
+	mon_u32 _pad1;
+	char path[MON_MAX_PATH_LEN];
+};
+
 /* sched_process_fork. Thread creation (CLONE_THREAD) is NOT emitted.          */
 /* header.* describes the creator (current task at fork time).                  */
 struct mon_process_fork_event {
@@ -196,6 +205,13 @@ MON_ASSERT_OFFSET(mon_process_exec_event, filename_len, 68);
 MON_ASSERT_OFFSET(mon_process_exec_event, _pad0, 70);
 MON_ASSERT_OFFSET(mon_process_exec_event, filename, 72);
 
+MON_STATIC_ASSERT(sizeof(struct mon_process_exec_attempt_event) == 328, "mon_process_exec_attempt_event size");
+MON_ASSERT_OFFSET(mon_process_exec_attempt_event, hdr, 0);
+MON_ASSERT_OFFSET(mon_process_exec_attempt_event, path_len, 64);
+MON_ASSERT_OFFSET(mon_process_exec_attempt_event, _pad0, 66);
+MON_ASSERT_OFFSET(mon_process_exec_attempt_event, _pad1, 68);
+MON_ASSERT_OFFSET(mon_process_exec_attempt_event, path, 72);
+
 MON_STATIC_ASSERT(sizeof(struct mon_process_fork_event) == 96, "mon_process_fork_event size");
 MON_ASSERT_OFFSET(mon_process_fork_event, hdr, 0);
 MON_ASSERT_OFFSET(mon_process_fork_event, creator_tgid, 64);
@@ -257,6 +273,7 @@ MON_ASSERT_OFFSET(mon_config, reserved, 4);
 	MON_STATIC_ASSERT(sizeof(struct t) <= MON_MAX_EVENT_SIZE, #t " exceeds MON_MAX_EVENT_SIZE")
 
 MON_ASSERT_EVENT_FITS(mon_process_exec_event);
+MON_ASSERT_EVENT_FITS(mon_process_exec_attempt_event);
 MON_ASSERT_EVENT_FITS(mon_process_fork_event);
 MON_ASSERT_EVENT_FITS(mon_process_exit_event);
 MON_ASSERT_EVENT_FITS(mon_file_open_event);

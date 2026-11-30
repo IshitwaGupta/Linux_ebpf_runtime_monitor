@@ -25,6 +25,7 @@ enum mon_event_type {
 	MON_EVENT_PROCESS_EXEC  = 1,
 	MON_EVENT_PROCESS_FORK  = 2,
 	MON_EVENT_PROCESS_EXIT  = 3,
+	MON_EVENT_PROCESS_EXEC_ATTEMPT = 4,
 
 	/* filesystem: 10..19 */
 	MON_EVENT_FILE_OPEN     = 10,
