@@ -30,7 +30,9 @@ static void set_child(struct mon_decoded_event *event, mon_u32 pid, mon_u64 star
 {
     event->header.flags |= MON_FLAG_CHILD_ID_VALID | MON_FLAG_CHILD_PPID_VALID;
     event->wire.fork.creator_tgid = event->header.pid;
+    event->wire.fork.creator_tid = event->header.tid;
     event->wire.fork.child_tgid = pid;
+    event->wire.fork.child_tid = pid;
     event->wire.fork.child_start_time_ns = start;
     event->wire.fork.child_ppid = ppid;
 }
@@ -53,6 +55,150 @@ static struct mon_process_tracker *new_tracker(size_t capacity)
     return mon_process_tracker_create((struct mon_process_tracker_config){
         .capacity = capacity, .idle_ttl_ns = 100, .reorder_window_ns = 25,
     });
+}
+
+static bool has_image(const struct mon_process_snapshot *snapshot, const char *image, bool truncated)
+{
+    return snapshot->image_valid && snapshot->image_len == strlen(image) &&
+           snapshot->image_truncated == truncated && strcmp(snapshot->image, image) == 0;
+}
+
+static bool image_unknown(const struct mon_process_snapshot *snapshot)
+{
+    return !snapshot->image_valid && !snapshot->image_truncated && !snapshot->image_len &&
+           snapshot->image[0] == '\0';
+}
+
+static int inherited_image_lifecycle(void)
+{
+    struct mon_process_tracker *tracker = new_tracker(8);
+    struct mon_process_context context;
+    struct mon_process_snapshot snapshot;
+    char creator_image[MON_MAX_PATH_LEN];
+    CHECK(tracker);
+    memset(creator_image, 'x', sizeof(creator_image) - 1);
+    creator_image[0] = '/';
+    creator_image[sizeof(creator_image) - 1] = '\0';
+
+    struct mon_decoded_event event = make_event(MON_EVENT_PROCESS_EXEC, 11, 5, 12);
+    set_image(&event, creator_image);
+    event.header.flags |= MON_FLAG_PATH_TRUNCATED;
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_EXEC, 12, 6, 22);
+    set_image(&event, "/real-parent");
+    mon_process_tracker_observe(tracker, &event, &context);
+
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 21);
+    event.header.tid = 13;
+    set_child(&event, 22, 20, 12);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.child.status == MON_PROCESS_TRACKED && context.child.id.start_ns == 20);
+    CHECK(context.child.parent.tgid == 12 && context.child.parent.start_ns == 6);
+    CHECK(has_image(&context.child, creator_image, true));
+
+    event = make_event(MON_EVENT_FILE_OPEN, 22, 20, 23);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(has_image(&context.subject, creator_image, true));
+    event = make_event(MON_EVENT_NET_CONNECT, 22, 20, 24);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(has_image(&context.subject, creator_image, true));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC_ATTEMPT, 22, 20, 25);
+    event.header.flags |= MON_FLAG_PATH_VALID;
+    event.wire.exec_attempt.path_len = 8;
+    memcpy(event.wire.exec_attempt.path, "/missing", 9);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(has_image(&context.subject, creator_image, true));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC, 22, 20, 26);
+    set_image(&event, "/child");
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(has_image(&context.subject, "/child", false));
+
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 21);
+    set_child(&event, 22, 20, 12);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(image_unknown(&context.child));
+    CHECK(mon_process_tracker_lookup(tracker, (struct mon_process_id){22, 20}, &snapshot));
+    CHECK(has_image(&snapshot, "/child", false));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC, 22, 20, 27);
+    event.header.flags |= MON_FLAG_READ_FAILED;
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(image_unknown(&context.subject));
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 21);
+    set_child(&event, 22, 20, 12);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(mon_process_tracker_lookup(tracker, (struct mon_process_id){22, 20}, &snapshot));
+    CHECK(image_unknown(&snapshot));
+    mon_process_tracker_destroy(tracker);
+    return 0;
+}
+
+static int unknown_or_stale_creator_image(void)
+{
+    struct mon_process_tracker *tracker = new_tracker(8);
+    struct mon_process_context context;
+    struct mon_process_snapshot snapshot;
+    CHECK(tracker);
+
+    struct mon_decoded_event event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 21);
+    set_child(&event, 22, 20, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.child.parent.tgid == 11 && image_unknown(&context.child));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC_ATTEMPT, 11, 5, 22);
+    event.header.flags |= MON_FLAG_PATH_VALID;
+    event.wire.exec_attempt.path_len = 8;
+    memcpy(event.wire.exec_attempt.path, "/missing", 9);
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 24);
+    set_child(&event, 23, 23, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(image_unknown(&context.child));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC, 11, 5, 25);
+    set_image(&event, "/old");
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_EXEC, 11, 5, 29);
+    event.header.flags |= MON_FLAG_READ_FAILED;
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 31);
+    set_child(&event, 24, 30, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.child.parent.tgid == 11 && image_unknown(&context.child));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC, 11, 5, 35);
+    set_image(&event, "/too-new");
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 36);
+    set_child(&event, 25, 34, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(image_unknown(&context.child));
+
+    event = make_event(MON_EVENT_PROCESS_EXEC, 11, 37, 38);
+    set_image(&event, "/reused-creator");
+    mon_process_tracker_observe(tracker, &event, &context);
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 5, 36);
+    set_child(&event, 26, 35, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.subject.status == MON_PROCESS_STALE && image_unknown(&context.child));
+
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 37, 40);
+    set_child(&event, 22, 39, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(has_image(&context.child, "/reused-creator", false));
+    event = make_event(MON_EVENT_FILE_OPEN, 22, 41, 42);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.subject.id.start_ns == 41 && image_unknown(&context.subject));
+    event = make_event(MON_EVENT_PROCESS_FORK, 11, 37, 40);
+    set_child(&event, 22, 39, 11);
+    mon_process_tracker_observe(tracker, &event, &context);
+    CHECK(context.child.status == MON_PROCESS_STALE && image_unknown(&context.child));
+    CHECK(mon_process_tracker_lookup(tracker, (struct mon_process_id){22, 41}, &snapshot));
+    CHECK(image_unknown(&snapshot));
+    mon_process_tracker_destroy(tracker);
+    return 0;
 }
 
 static int lifecycle_and_reuse(void)
@@ -289,11 +435,18 @@ static int capacity_and_expiry(void)
 
     tracker = new_tracker(1);
     CHECK(tracker);
+    event = make_event(MON_EVENT_PROCESS_EXEC, 11, 10, 15);
+    set_image(&event, "/evicted-creator");
+    mon_process_tracker_observe(tracker, &event, &context);
     event = make_event(MON_EVENT_PROCESS_FORK, 11, 10, 21);
     set_child(&event, 22, 20, 11);
     mon_process_tracker_observe(tracker, &event, &context);
     CHECK(context.subject.status == MON_PROCESS_TRACKED && context.child.parent.tgid == 11);
     CHECK(context.child.parent.start_ns == 10 && mon_process_tracker_count(tracker) == 1);
+    CHECK(!mon_process_tracker_lookup(tracker, (struct mon_process_id){11, 10}, &snapshot));
+    CHECK(has_image(&context.child, "/evicted-creator", false));
+    CHECK(mon_process_tracker_lookup(tracker, (struct mon_process_id){22, 20}, &snapshot));
+    CHECK(has_image(&snapshot, "/evicted-creator", false));
     mon_process_tracker_destroy(tracker);
 
     tracker = new_tracker(64);
@@ -313,6 +466,7 @@ static int capacity_and_expiry(void)
 
 int main(void)
 {
-    return lifecycle_and_reuse() || missing_and_late_parents() ||
+    return inherited_image_lifecycle() || unknown_or_stale_creator_image() ||
+           lifecycle_and_reuse() || missing_and_late_parents() ||
            incomplete_and_reordered_events() || capacity_and_expiry();
 }

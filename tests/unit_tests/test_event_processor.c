@@ -139,7 +139,82 @@ static int collector_processes_before_display_filter(void)
     return 0;
 }
 
+static int history_keeps_inherited_images(void)
+{
+    struct mon_event_processor *processor = new_processor(8);
+    struct mon_decoded_event decoded;
+    struct mon_enriched_event stored;
+    struct mon_process_snapshot child;
+    CHECK(processor);
+
+    struct mon_process_exec_event exec = {
+        .hdr = header(MON_EVENT_PROCESS_EXEC, sizeof(exec), 10),
+        .filename = "/creator", .filename_len = 8,
+    };
+    exec.hdr.flags |= MON_FLAG_PATH_VALID;
+    CHECK(mon_decode_event(&exec, sizeof(exec), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, NULL) == 1);
+
+    struct mon_process_fork_event fork_event = {
+        .hdr = header(MON_EVENT_PROCESS_FORK, sizeof(fork_event), 16),
+        .creator_tgid = 41, .creator_tid = 41,
+        .child_tgid = 42, .child_tid = 42, .child_start_time_ns = 15, .child_ppid = 41,
+    };
+    fork_event.hdr.flags |= MON_FLAG_CHILD_ID_VALID | MON_FLAG_CHILD_PPID_VALID;
+    CHECK(mon_decode_event(&fork_event, sizeof(fork_event), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, &stored) == 2);
+    CHECK(stored.process.child.image_valid && strcmp(stored.process.child.image, "/creator") == 0);
+
+    struct mon_file_open_event open = {
+        .hdr = header(MON_EVENT_FILE_OPEN, sizeof(open), 17),
+        .syscall_kind = MON_FILE_SYSCALL_OPENAT,
+    };
+    open.hdr.pid = open.hdr.tid = 42;
+    open.hdr.start_time_ns = 15;
+    CHECK(mon_decode_event(&open, sizeof(open), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, NULL) == 3);
+
+    struct mon_net_connect_event connect = {
+        .hdr = open.hdr, .family = MON_AF_INET,
+        .semantics = MON_NET_SEM_CONNECT_ATTEMPT, .addr_len = 16,
+    };
+    connect.hdr.event_type = MON_EVENT_NET_CONNECT;
+    connect.hdr.event_size = sizeof(connect);
+    connect.hdr.timestamp_ns = 18;
+    CHECK(mon_decode_event(&connect, sizeof(connect), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, NULL) == 4);
+
+    memcpy(exec.filename, "/changed", 9);
+    exec.hdr.timestamp_ns = 19;
+    CHECK(mon_decode_event(&exec, sizeof(exec), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, NULL) == 5);
+    CHECK(mon_event_processor_process_lookup(processor, (struct mon_process_id){42, 15}, &child));
+    CHECK(child.image_valid && strcmp(child.image, "/creator") == 0);
+
+    memcpy(exec.filename, "/child", 7);
+    exec.filename_len = 6;
+    exec.hdr.pid = exec.hdr.tid = 42;
+    exec.hdr.start_time_ns = 15;
+    exec.hdr.timestamp_ns = 20;
+    CHECK(mon_decode_event(&exec, sizeof(exec), &decoded) == MON_DECODE_OK);
+    CHECK(mon_event_processor_record(processor, &decoded, &stored) == 6);
+    CHECK(stored.process.subject.image_valid && strcmp(stored.process.subject.image, "/child") == 0);
+
+    CHECK(mon_event_processor_get(processor, 2, &stored));
+    CHECK(stored.event.header.event_type == MON_EVENT_PROCESS_FORK);
+    CHECK(stored.process.child.image_valid && strcmp(stored.process.child.image, "/creator") == 0);
+    CHECK(mon_event_processor_get(processor, 3, &stored));
+    CHECK(stored.event.header.event_type == MON_EVENT_FILE_OPEN);
+    CHECK(stored.process.subject.image_valid && strcmp(stored.process.subject.image, "/creator") == 0);
+    CHECK(mon_event_processor_get(processor, 4, &stored));
+    CHECK(stored.event.header.event_type == MON_EVENT_NET_CONNECT);
+    CHECK(stored.process.subject.image_valid && strcmp(stored.process.subject.image, "/creator") == 0);
+    mon_event_processor_destroy(processor);
+    return 0;
+}
+
 int main(void)
 {
-    return history_owns_snapshots() || collector_processes_before_display_filter();
+    return history_owns_snapshots() || collector_processes_before_display_filter() ||
+           history_keeps_inherited_images();
 }

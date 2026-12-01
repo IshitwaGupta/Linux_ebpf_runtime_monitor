@@ -17,6 +17,7 @@ struct process_entry {
     mon_u64 parent_updated_ns;
     mon_u64 comm_ns;
     mon_u64 exec_ns;
+    mon_u64 image_since_ns;
     bool exec_seen;
     struct process_entry *older;
     struct process_entry *newer;
@@ -126,6 +127,7 @@ static void reset_entry(struct process_entry *entry, struct mon_process_id id)
     entry->parent_updated_ns = 0;
     entry->comm_ns = 0;
     entry->exec_ns = 0;
+    entry->image_since_ns = 0;
     entry->exec_seen = false;
 }
 
@@ -206,7 +208,7 @@ static void snapshot_at(struct mon_process_tracker *tracker, struct process_entr
         result->comm_valid = false;
         memset(result->comm, 0, sizeof(result->comm));
     }
-    if (time_ns < entry->exec_ns) {
+    if (time_ns < entry->image_since_ns) {
         result->image_valid = false;
         result->image_truncated = false;
         result->image_len = 0;
@@ -230,18 +232,19 @@ static void update_lifecycle(struct process_entry *entry, bool leader_exit, mon_
     }
 }
 
-static void observe_subject(struct mon_process_tracker *tracker, const struct mon_decoded_event *event,
-                            struct mon_process_snapshot *result)
+static struct process_entry *observe_subject(struct mon_process_tracker *tracker,
+                                             const struct mon_decoded_event *event,
+                                             struct mon_process_snapshot *result)
 {
     const struct mon_event_header *header = &event->header;
     if (!(header->flags & MON_FLAG_START_TIME_VALID))
-        return;
+        return NULL;
 
     struct mon_process_id id = {header->pid, header->start_time_ns};
     mon_u64 time_ns = header->timestamp_ns;
     struct process_entry *entry = get_entry(tracker, id, time_ns, result);
     if (!entry)
-        return;
+        return NULL;
     update_lifecycle(entry, header->event_type == MON_EVENT_PROCESS_EXIT, time_ns);
     if (header->flags & MON_FLAG_PPID_VALID)
         update_parent(entry, header->ppid, time_ns);
@@ -256,6 +259,7 @@ static void observe_subject(struct mon_process_tracker *tracker, const struct mo
         struct mon_process_snapshot *snapshot = &entry->snapshot;
         entry->exec_seen = true;
         entry->exec_ns = time_ns;
+        entry->image_since_ns = time_ns;
         if (!(header->flags & MON_FLAG_COMM_VALID) && time_ns > entry->comm_ns) {
             snapshot->comm_valid = false;
             memset(snapshot->comm, 0, sizeof(snapshot->comm));
@@ -269,6 +273,7 @@ static void observe_subject(struct mon_process_tracker *tracker, const struct mo
             memcpy(snapshot->image, event->wire.exec.filename, snapshot->image_len);
     }
     snapshot_at(tracker, entry, time_ns, result);
+    return entry;
 }
 
 void mon_process_tracker_observe(struct mon_process_tracker *tracker,
@@ -279,7 +284,7 @@ void mon_process_tracker_observe(struct mon_process_tracker *tracker,
     const struct mon_event_header *header = &event->header;
     mon_u64 time_ns = header->timestamp_ns;
     mon_process_tracker_advance(tracker, time_ns);
-    observe_subject(tracker, event, &context->subject);
+    const struct process_entry *creator_entry = observe_subject(tracker, event, &context->subject);
     if (header->event_type != MON_EVENT_PROCESS_FORK || !(header->flags & MON_FLAG_CHILD_ID_VALID))
         return;
 
@@ -287,11 +292,24 @@ void mon_process_tracker_observe(struct mon_process_tracker *tracker,
     if (fork_event->child_tgid == header->pid)
         return;
     struct mon_process_id id = {fork_event->child_tgid, fork_event->child_start_time_ns};
+    const struct mon_process_snapshot *source = &context->subject;
+    /* Capture eligibility before child insertion, which can evict the creator. */
+    const bool inherit_image = creator_entry && source->image_valid &&
+        fork_event->creator_tgid == source->id.tgid && fork_event->creator_tid == header->tid &&
+        source->id.start_ns < id.start_ns && creator_entry->image_since_ns <= id.start_ns;
     struct process_entry *child = get_entry(tracker, id, time_ns, &context->child);
     if (!child)
         return;
 
     update_lifecycle(child, false, time_ns);
+    if (inherit_image && !child->exec_seen && !child->snapshot.image_valid) {
+        /* Inherited context leaves successful-exec state untouched. */
+        memcpy(child->snapshot.image, source->image, sizeof(child->snapshot.image));
+        child->snapshot.image_len = source->image_len;
+        child->snapshot.image_valid = true;
+        child->snapshot.image_truncated = source->image_truncated;
+        child->image_since_ns = id.start_ns;
+    }
     if (header->flags & MON_FLAG_CHILD_PPID_VALID) {
         update_parent(child, fork_event->child_ppid, time_ns);
         /* Fork can prove this edge even if inserting the child evicted its creator. */

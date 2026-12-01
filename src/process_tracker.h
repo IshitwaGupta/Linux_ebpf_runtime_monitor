@@ -35,7 +35,7 @@ struct mon_process_snapshot {
     enum mon_process_lifecycle lifecycle;
     char comm[MON_TASK_COMM_LEN]; /* Latest observed task comm at snapshot time. */
     bool comm_valid;
-    char image[MON_MAX_PATH_LEN];
+    char image[MON_MAX_PATH_LEN]; /* Raw executable context observed at exec or inherited at fork. */
     mon_u16 image_len;
     bool image_valid;
     bool image_truncated;
