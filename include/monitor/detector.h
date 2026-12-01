@@ -47,9 +47,11 @@ struct mon_alert {
     mon_u32 risk_score;
     enum mon_correlation_kind correlation;
     struct mon_process_snapshot process;
+    bool process_generation_unknown;
     struct mon_process_id ancestor; /* Non-zero TGID when linked to an ancestor generation. */
     mon_event_id trigger_event_id;
     mon_event_id evidence_ids[MON_ALERT_MAX_EVIDENCE];
+    enum mon_event_type evidence_types[MON_ALERT_MAX_EVIDENCE]; /* Retained after history expiry. */
     size_t evidence_count;
     struct mon_risk_assessment assessment;
 };
@@ -57,13 +59,14 @@ struct mon_alert {
 struct mon_detector_config {
     size_t process_window_capacity; /* Max tracked process score windows (LRU evicted). */
     mon_u64 correlation_window_ns;  /* Bounded lookback for ancestry/burst correlation. */
-    mon_u64 alert_cooldown_ns;      /* Minimum interval before re-alerting same (pid, rule). */
+    mon_u64 alert_cooldown_ns;      /* Minimum interval for a repeated rule or correlation tier. */
     mon_u32 threshold_low;
     mon_u32 threshold_medium;
     mon_u32 threshold_high;
     mon_u32 threshold_critical;
     mon_u32 per_rule_cap;           /* Max points one rule may contribute per process window. */
     mon_u32 ancestry_bonus;         /* Extra score points for proven parent/child correlation. */
+    enum mon_severity correlation_min_rule_severity; /* At least one sequence rule must reach this tier. */
     bool deduplicate_exec_pairs;    /* Avoid double-counting execve attempt + exec success. */
 };
 
@@ -78,6 +81,10 @@ struct mon_detector_stats {
 
 /* Populate safe default thresholds, caps and correlation windows. */
 struct mon_detector_config mon_detector_config_defaults(void);
+bool mon_detector_config_valid(const struct mon_detector_config *config);
+/* Load an optional detector YAML mapping over an existing configuration. */
+int mon_detector_config_load_file(struct mon_detector_config *config, const char *path,
+                                  struct mon_rule_error *error);
 
 /* The detector borrows both rule_set and processor; caller keeps them valid for detector lifetime. */
 struct mon_detector *mon_detector_create(const struct mon_rule_set *rules,
@@ -88,9 +95,9 @@ void mon_detector_destroy(struct mon_detector *detector);
 /* Advance monotonic watermark and expire old correlation/cooldown state. */
 void mon_detector_advance(struct mon_detector *detector, mon_u64 now_ns);
 
-/* Evaluate one enriched event against loaded rules and correlation state.
- * Writes up to `alert_capacity` alerts into `alerts` and sets `*alerts_out` (if non-NULL).
- * Returns 0 on success, -1 on invalid arguments or internal error. */
+/* Evaluate normalized events in processor ID order. Writes up to `alert_capacity`
+ * findings (correlation first) and sets `*alerts_out` when supplied. State is
+ * retained even when the output is full. Returns zero or negative errno. */
 int mon_detector_evaluate(struct mon_detector *detector,
                           const struct mon_enriched_event *event,
                           struct mon_alert *alerts,

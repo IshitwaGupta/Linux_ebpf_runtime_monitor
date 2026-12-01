@@ -15,12 +15,13 @@ static int copy_text(char *out, size_t capacity, const char *text, size_t size)
     return 0;
 }
 
-static int copy_process(struct mon_alert_process *out, const struct mon_process_snapshot *process)
+static int copy_process(struct mon_alert_process *out, const struct mon_process_snapshot *process,
+                        bool generation_unknown)
 {
     if (!process->id.tgid)
         return 0;
     out->tgid = process->id.tgid;
-    out->generation_known = true;
+    out->generation_known = !generation_unknown;
     out->start_ns = process->id.start_ns;
     if (process->parent_observed) {
         out->parent_tgid = process->parent_tgid;
@@ -63,18 +64,18 @@ static int add_rule(struct mon_alert_details *out, const struct mon_score_factor
     return result;
 }
 
-static enum mon_alert_observation evidence_observation(mon_event_id id, const struct mon_finding_sources *sources)
+static enum mon_alert_observation evidence_observation(mon_event_id id, enum mon_event_type type,
+                                                        const struct mon_finding_sources *sources)
 {
-    if (!sources)
-        return MON_ALERT_OBSERVATION_UNKNOWN;
-    struct mon_enriched_event event;
-    if (!sources->processor || !mon_event_processor_get(sources->processor, id, &event)) {
+    if (sources) {
+        struct mon_enriched_event event;
         enum mon_alert_observation value = MON_ALERT_OBSERVATION_UNKNOWN;
-        if (sources->get_observation && sources->get_observation(sources->observation_context, id, &value))
+        if (sources->processor && mon_event_processor_get(sources->processor, id, &event))
+            type = (enum mon_event_type)event.event.header.event_type;
+        else if (sources->get_observation && sources->get_observation(sources->observation_context, id, &value))
             return value;
-        return MON_ALERT_OBSERVATION_UNKNOWN;
     }
-    switch (event.event.header.event_type) {
+    switch (type) {
     case MON_EVENT_PROCESS_EXEC:
         return MON_ALERT_SUCCEEDED;
     case MON_EVENT_PROCESS_EXEC_ATTEMPT:
@@ -87,7 +88,8 @@ static enum mon_alert_observation evidence_observation(mon_event_id id, const st
     }
 }
 
-static int add_evidence(struct mon_alert_details *out, mon_event_id id, const struct mon_finding_sources *sources)
+static int add_evidence(struct mon_alert_details *out, mon_event_id id, enum mon_event_type type,
+                        const struct mon_finding_sources *sources)
 {
     if (!id)
         return -EINVAL;
@@ -96,7 +98,7 @@ static int add_evidence(struct mon_alert_details *out, mon_event_id id, const st
             return 0;
     if (out->evidence_count == MON_DISPATCH_MAX_EVIDENCE)
         return -E2BIG;
-    out->evidence[out->evidence_count++] = (struct mon_alert_evidence){id, evidence_observation(id, sources)};
+    out->evidence[out->evidence_count++] = (struct mon_alert_evidence){id, evidence_observation(id, type, sources)};
     return 0;
 }
 
@@ -106,7 +108,10 @@ int mon_finding_to_alert_details(struct mon_alert_details *out, const struct mon
     if (!out || !finding || finding->evidence_count > MON_ALERT_MAX_EVIDENCE ||
         finding->assessment.factor_count > MON_DETECTOR_MAX_FACTORS)
         return -EINVAL;
-    struct mon_alert_details details = {.score = finding->risk_score};
+    struct mon_alert_details details = {
+        .score = finding->risk_score, .trigger_event_id = finding->trigger_event_id,
+        .correlation = finding->correlation, .ancestor = finding->ancestor,
+    };
     switch (finding->severity) {
     case MON_SEVERITY_LOW: details.severity = MON_ALERT_LOW; break;
     case MON_SEVERITY_MEDIUM: details.severity = MON_ALERT_MEDIUM; break;
@@ -114,20 +119,22 @@ int mon_finding_to_alert_details(struct mon_alert_details *out, const struct mon
     case MON_SEVERITY_CRITICAL: details.severity = MON_ALERT_CRITICAL; break;
     default: return -EINVAL;
     }
-    int result = copy_process(&details.process, &finding->process);
+    int result = copy_process(&details.process, &finding->process, finding->process_generation_unknown);
     if (!result)
         result = copy_text(details.explanation, sizeof(details.explanation), finding->assessment.summary,
                            sizeof(finding->assessment.summary));
     for (size_t i = 0; !result && i < finding->assessment.factor_count; ++i) {
         const struct mon_score_factor *factor = &finding->assessment.factors[i];
         result = add_rule(&details, factor, sources);
+        if (!result && factor->event_id)
+            details.score_factors[details.score_factor_count++] = *factor;
         if (!result && !details.explanation[0])
             result = copy_text(details.explanation, sizeof(details.explanation), factor->reason, sizeof(factor->reason));
     }
     for (size_t i = 0; !result && i < finding->evidence_count; ++i)
-        result = add_evidence(&details, finding->evidence_ids[i], sources);
+        result = add_evidence(&details, finding->evidence_ids[i], finding->evidence_types[i], sources);
     if (!result && finding->trigger_event_id)
-        result = add_evidence(&details, finding->trigger_event_id, sources);
+        result = add_evidence(&details, finding->trigger_event_id, 0, sources);
     if (result)
         return result;
     if (!mon_alert_details_valid(&details))

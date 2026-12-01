@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "monitor/detector.h"
+
 #define MON_ALERT_MAX_RULES 16u
 #define MON_DISPATCH_MAX_EVIDENCE 16u
 #define MON_ALERT_RULE_ID_BYTES 64u
@@ -66,6 +68,11 @@ struct mon_alert_details {
     size_t evidence_count;
     struct mon_alert_evidence evidence[MON_DISPATCH_MAX_EVIDENCE];
     char explanation[512];
+    mon_event_id trigger_event_id;
+    enum mon_correlation_kind correlation;
+    struct mon_process_id ancestor;
+    size_t score_factor_count;
+    struct mon_score_factor score_factors[MON_DETECTOR_MAX_FACTORS];
     /* Optional, canonical subject of the finding within the rules and process. */
     char finding_key[MON_ALERT_FINDING_KEY_BYTES];
 };
@@ -74,10 +81,13 @@ struct mon_dispatched_alert {
     struct mon_alert_id id;
     uint64_t emitted_monotonic_ns;
     struct mon_alert_details details;
+    char containment_boot_id[37];
+    uint64_t containment_start_ticks;
 };
 
 const char *mon_alert_severity_name(enum mon_alert_severity severity);
 const char *mon_alert_observation_name(enum mon_alert_observation observation);
+const char *mon_alert_correlation_name(enum mon_correlation_kind correlation);
 bool mon_alert_details_valid(const struct mon_alert_details *details);
 /* Writes the canonical terminal and JSON identifier. Returns zero or a negative errno. */
 int mon_alert_id_format(char *text, size_t size, struct mon_alert_id id);

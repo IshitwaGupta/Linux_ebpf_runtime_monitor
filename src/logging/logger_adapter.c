@@ -28,7 +28,7 @@ struct mon_logger_config mon_logger_config_defaults(void)
     };
 }
 
-int mon_logger_open_for_run(struct mon_logger **out, const struct mon_logger_config *config, uint64_t run_id)
+int mon_logger_open_for_run(struct mon_logger **out, const struct mon_logger_config *config, mon_u64 run_id)
 {
     if (!out || *out || !config || !run_id || !config->max_file_bytes || config->max_file_bytes > INT64_MAX)
         return -EINVAL;

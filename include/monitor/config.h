@@ -17,6 +17,8 @@ enum mon_monitor_scope {
 struct mon_daemon_config {
     const char *bpf_object_path;
     const char *rules_path; /* Path to rules directory or single YAML rule file (optional). */
+    const char *log_dir;    /* Private directory for paired JSONL outputs (optional). */
+    const char *demo_root;  /* Opt-in fixture profile (optional). */
     enum mon_monitor_scope scope;
     mon_u32 pid_filter;     /* Display filter only; tracking/detection always see all events. */
     bool check_object_only;

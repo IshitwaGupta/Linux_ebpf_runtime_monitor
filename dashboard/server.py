@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Read-only, localhost-only, stdlib-only dashboard for the eBPF monitor JSONL logs."""
+import argparse, collections, json, os, sys, threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+LOCK = threading.Lock()
+SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+
+
+class Tail:
+    def __init__(s, path, maxlen):
+        s.path, s.recs = path, collections.deque(maxlen=maxlen)
+        s.pos, s.ino, s.buf, s.bad, s.err, s.size, s.total = 0, None, b"", 0, None, 0, 0
+
+    def poll(s):
+        try:
+            st = os.stat(s.path)
+        except OSError as e:
+            s.err = e.strerror
+            return
+        if s.ino != st.st_ino or st.st_size < s.pos:  # rotated or truncated
+            s.ino, s.pos, s.buf, s.bad, s.total = st.st_ino, 0, b"", 0, 0
+            s.recs.clear()
+        s.size = st.st_size
+        try:
+            with open(s.path, "rb") as f:
+                f.seek(s.pos)
+                while True:
+                    data = f.read(4 << 20)
+                    if not data:
+                        break
+                    s.pos += len(data)
+                    s.buf += data
+                    *lines, s.buf = s.buf.split(b"\n")
+                    for ln in lines:
+                        if not ln.strip():
+                            continue
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            s.bad += 1
+                            continue
+                        if isinstance(r, dict):
+                            s.recs.append(r)
+                            s.total += 1
+                        else:
+                            s.bad += 1
+            s.err = None
+        except OSError as e:
+            s.err = e.strerror
+
+    def info(s):
+        return {"path": s.path, "error": s.err, "size": s.size, "records": s.total, "kept": len(s.recs), "invalid_lines": s.bad}
+
+
+def g(d, *keys):
+    for k in keys:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+class Data:
+    def __init__(s, ev, al):
+        s.ev, s.al = ev, al
+
+    def refresh(s):
+        s.ev.poll(); s.al.poll()
+        # Events carry only monotonic time; alerts carry both, so a per-run offset gives wall time.
+        s.off = {}
+        for a in s.al.recs:
+            m, w = a.get("emitted_monotonic_ns"), a.get("wall_time_unix_ns")
+            if isinstance(m, int) and isinstance(w, int):
+                s.off[a.get("run_id")] = w - m
+
+    def wall_ms(s, run, mono):
+        o = s.off.get(run)
+        return (mono + o) // 1_000_000 if o is not None and isinstance(mono, int) else None
+
+    def ev_row(s, r):
+        return {"r": r, "t": s.wall_ms(r.get("run_id"), r.get("timestamp_monotonic_ns"))}
+
+    def al_row(s, r):
+        m = r.get("wall_time_unix_ns")
+        return {"r": r, "t": m // 1_000_000 if isinstance(m, int) else None}
+
+    @staticmethod
+    def hit(r, q):
+        return not q or q in json.dumps(r, ensure_ascii=False).lower()
+
+    def events(s, a):
+        typ, q, run, eid = a.get("type"), a.get("q", "").lower(), a.get("run"), a.get("id")
+        lim, out = min(int(a.get("limit", 200) or 200), 1000), []
+        for r in reversed(s.ev.recs):
+            if typ and r.get("event_type") != typ: continue
+            if run and r.get("run_id") != run: continue
+            if eid and str(r.get("event_id")) != eid: continue
+            if not s.hit(r, q): continue
+            out.append(s.ev_row(r))
+            if len(out) >= lim: break
+        return out
+
+    def alerts(s, a):
+        sev, q, lim, out = a.get("sev"), a.get("q", "").lower(), min(int(a.get("limit", 200) or 200), 1000), []
+        for r in reversed(s.al.recs):
+            if sev and r.get("severity") != sev: continue
+            if not s.hit(r, q): continue
+            out.append(s.al_row(r))
+            if len(out) >= lim: break
+        return out
+
+    def processes(s, a):
+        q, P = a.get("q", "").lower(), {}
+        alerts = collections.Counter((g(x, "process", "tgid"), g(x, "process", "start_ns")) for x in s.al.recs)
+        for r in s.ev.recs:
+            p = r.get("process") or {}
+            k = (p.get("tgid"), p.get("start_ns"))
+            e = P.get(k)
+            if e is None:
+                e = P[k] = {"tgid": k[0], "start_ns": k[1], "comm": p.get("comm"), "uid": p.get("uid"), "gid": p.get("gid"),
+                            "parent_tgid": p.get("parent_tgid"), "count": 0, "types": collections.Counter(), "last": 0,
+                            "run_id": r.get("run_id"), "exit_seen": False, "alerts": alerts.get(k, 0)}
+            e["count"] += 1
+            e["types"][r.get("event_type")] += 1
+            e["last"] = max(e["last"], r.get("timestamp_monotonic_ns") or 0)
+            if r.get("event_type") == "PROCESS_EXIT": e["exit_seen"] = True
+        rows = [e for e in P.values() if not q or q in json.dumps(e, default=str).lower()]
+        rows.sort(key=lambda e: e["last"], reverse=True)
+        for e in rows: e["t"] = s.wall_ms(e["run_id"], e["last"])
+        return rows[:500]
+
+    def summary(s):
+        types, comms, paths, sev = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
+        tmax = max((r.get("timestamp_monotonic_ns") or 0 for r in s.ev.recs), default=0)
+        B, W = 60, 5_000_000_000
+        tl = [collections.Counter() for _ in range(B)]
+        for r in s.ev.recs:
+            t = r.get("event_type")
+            types[t] += 1
+            comms[g(r, "process", "comm")] += 1
+            if t == "FILE_OPEN": paths[g(r, "payload", "path")] += 1
+            i = (tmax - (r.get("timestamp_monotonic_ns") or 0)) // W
+            if 0 <= i < B: tl[i][t] += 1
+        for a in s.al.recs: sev[a.get("severity")] += 1
+        top = lambda c: [[k, v] for k, v in c.most_common(10) if k is not None]
+        return {"files": {"events": s.ev.info(), "alerts": s.al.info()}, "types": dict(types), "severity": dict(sev),
+                "top_comms": top(comms), "top_paths": top(paths), "timeline": [dict(b) for b in reversed(tl)],
+                "bucket_s": W // 10**9, "total_events": len(s.ev.recs), "total_alerts": len(s.al.recs),
+                "runs": sorted({r.get("run_id") for r in s.ev.recs} | {r.get("run_id") for r in s.al.recs} - {None})[-5:]}
+
+
+def make_handler(data, allowed_hosts):
+    static = {"/": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
+              "/app.js": ("app.js", "application/javascript; charset=utf-8")}
+    api = {"/api/summary": lambda a: data.summary(), "/api/events": data.events, "/api/alerts": data.alerts, "/api/processes": data.processes}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def send(self, code, body, ctype):
+            self.send_response(code)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
+                         ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.headers.get("Host", "") not in allowed_hosts:  # blocks DNS-rebinding
+                return self.send(403, b"forbidden host", "text/plain")
+            u = urlparse(self.path)
+            if u.path in static:
+                name, ct = static[u.path]
+                with open(os.path.join(HERE, "static", name), "rb") as f:
+                    return self.send(200, f.read(), ct)
+            if u.path in api:
+                a = {k: v[0] for k, v in parse_qs(u.query).items()}
+                try:
+                    with LOCK:
+                        data.refresh()
+                        body = json.dumps(api[u.path](a), default=str).encode()
+                except Exception as e:  # keep serving on bad input
+                    return self.send(400, json.dumps({"error": str(e)}).encode(), "application/json")
+                return self.send(200, body, "application/json")
+            self.send(404, b"not found", "text/plain")
+
+        do_POST = do_PUT = do_DELETE = do_PATCH = lambda self: self.send(405, b"read-only", "text/plain")
+
+    return H
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--events", default=os.environ.get("DASH_EVENTS", os.path.join(ROOT, "logs", "events.jsonl")))
+    p.add_argument("--alerts", default=os.environ.get("DASH_ALERTS", os.path.join(ROOT, "logs", "alerts.jsonl")))
+    p.add_argument("--port", type=int, default=int(os.environ.get("DASH_PORT", "8765")))
+    p.add_argument("--host", default="127.0.0.1", help="loopback only")
+    p.add_argument("--max-records", type=int, default=50000, help="records kept in memory per file")
+    a = p.parse_args()
+    if a.host not in ("127.0.0.1", "localhost"):
+        sys.exit("refusing to bind to non-loopback address")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        print("warning: running as root is not required; consider an unprivileged user", file=sys.stderr)
+    data = Data(Tail(a.events, a.max_records), Tail(a.alerts, a.max_records))
+    hosts = {f"127.0.0.1:{a.port}", f"localhost:{a.port}"}
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts))
+    print(f"Dashboard: http://127.0.0.1:{a.port}\n events: {a.events}\n alerts: {a.alerts}\nCtrl+C to stop")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -187,22 +187,59 @@ int mon_jsonl_close(struct mon_jsonl **file)
     return result;
 }
 
-static int open_private_directory(const char *directory)
+static int validate_directory(int fd)
+{
+    struct stat info;
+    if (fstat(fd, &info) < 0)
+        return -errno;
+    if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() ||
+        (info.st_mode & (S_IRWXG | S_IRWXO)))
+        return -EPERM;
+    return 0;
+}
+
+int mon_log_open_private_directory(const char *directory)
 {
     int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
         return -errno;
-    struct stat info;
-    int result = 0;
-    if (fstat(fd, &info) < 0)
-        result = -errno;
-    else if (info.st_uid != geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)))
-        result = -EPERM;
+    int result = validate_directory(fd);
     if (result) {
         close(fd);
         return result;
     }
     return fd;
+}
+
+int mon_jsonl_open_private_at(struct mon_jsonl **out, int directory_fd, const char *name,
+                             uint64_t max_file_bytes)
+{
+    if (!out || *out || !name || !*name || strchr(name, '/') ||
+        !strcmp(name, ".") || !strcmp(name, "..") || !valid_limit(max_file_bytes))
+        return -EINVAL;
+    int result = validate_directory(directory_fd);
+    if (!result)
+        result = open_at(out, directory_fd, name, max_file_bytes);
+    if (!result)
+        result = sync_fd(directory_fd);
+    if (result)
+        mon_jsonl_close(out);
+    return result;
+}
+
+int mon_jsonl_reader(const struct mon_jsonl *file, FILE **out)
+{
+    int fd = fcntl(file->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+    if (lseek(fd, 0, SEEK_SET) >= 0) {
+        *out = fdopen(fd, "r");
+        if (*out)
+            return 0;
+    }
+    int result = -errno;
+    close(fd);
+    return result;
 }
 
 int mon_jsonl_open_private(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes)
@@ -220,7 +257,7 @@ int mon_jsonl_open_private(struct mon_jsonl **out, const char *path, uint64_t ma
         directory = slash == copy ? "/" : copy;
         name = slash + 1;
     }
-    int fd = *name ? open_private_directory(directory) : -EINVAL;
+    int fd = *name ? mon_log_open_private_directory(directory) : -EINVAL;
     int result = fd < 0 ? fd : open_at(out, fd, name, max_file_bytes);
     if (!result)
         result = sync_fd(fd);
@@ -249,7 +286,7 @@ int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory,
     struct mon_log_outputs *outputs = calloc(1, sizeof(*outputs));
     if (!outputs)
         return -ENOMEM;
-    int directory_fd = open_private_directory(directory);
+    int directory_fd = mon_log_open_private_directory(directory);
     int result = directory_fd < 0 ? directory_fd : open_outputs(outputs, directory_fd, max_file_bytes);
     if (directory_fd >= 0 && close(directory_fd) < 0 && !result)
         result = -errno;

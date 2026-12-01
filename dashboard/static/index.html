@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>eBPF Runtime Monitor</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header>
+  <h1>eBPF Runtime Monitor</h1>
+  <nav id="tabs">
+    <button data-tab="overview">Overview</button><button data-tab="events">Events</button><button data-tab="alerts">Alerts</button>
+    <button data-tab="processes">Processes</button><button data-tab="files">File activity</button><button data-tab="network">Network</button>
+    <button data-tab="quarantine">Quarantine</button>
+  </nav>
+  <div class="tools">
+    <input id="q" type="search" placeholder="Search current view" aria-label="Search">
+    <select id="type" aria-label="Event type"><option value="">All event types</option></select>
+    <select id="sev" aria-label="Severity"><option value="">All severities</option></select>
+    <select id="every" aria-label="Refresh interval"><option value="2000">Refresh 2s</option><option value="5000" selected>Refresh 5s</option><option value="15000">Refresh 15s</option><option value="0">Paused</option></select>
+    <span id="status" class="pill">connecting</span>
+  </div>
+</header>
+<main id="view"></main>
+<dialog id="dlg"><button id="close">Close</button><pre id="json"></pre></dialog>
+<script src="/app.js"></script></body></html>

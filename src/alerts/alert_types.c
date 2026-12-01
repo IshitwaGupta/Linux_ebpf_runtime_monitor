@@ -37,6 +37,17 @@ const char *mon_alert_observation_name(enum mon_alert_observation observation)
     return NULL;
 }
 
+const char *mon_alert_correlation_name(enum mon_correlation_kind correlation)
+{
+    switch (correlation) {
+    case MON_CORR_NONE: return "none";
+    case MON_CORR_EXEC_PAIR: return "exec_pair";
+    case MON_CORR_PROCESS_BURST: return "process_sequence";
+    case MON_CORR_ANCESTRY_CHAIN: return "ancestry_sequence";
+    }
+    return NULL;
+}
+
 static bool valid_process(const struct mon_alert_process *process)
 {
     if (!memchr(process->comm, '\0', sizeof(process->comm)) ||
@@ -56,7 +67,8 @@ bool mon_alert_details_valid(const struct mon_alert_details *details)
         !details->evidence_count || details->evidence_count > MON_DISPATCH_MAX_EVIDENCE ||
         !details->explanation[0] || !memchr(details->explanation, '\0', sizeof(details->explanation)) ||
         !memchr(details->finding_key, '\0', sizeof(details->finding_key)) ||
-        !valid_process(&details->process))
+        !valid_process(&details->process) || !mon_alert_correlation_name(details->correlation) ||
+        details->score_factor_count > MON_DETECTOR_MAX_FACTORS)
         return false;
 
     for (size_t i = 0; i < details->rule_count; ++i) {
@@ -69,6 +81,7 @@ bool mon_alert_details_valid(const struct mon_alert_details *details)
             if (strcmp(rule->id, details->rules[j].id) == 0)
                 return false;
     }
+    bool trigger_retained = !details->trigger_event_id;
     for (size_t i = 0; i < details->evidence_count; ++i) {
         const struct mon_alert_evidence *evidence = &details->evidence[i];
         if (!evidence->event_id || !mon_alert_observation_name(evidence->observation))
@@ -76,6 +89,23 @@ bool mon_alert_details_valid(const struct mon_alert_details *details)
         for (size_t j = 0; j < i; ++j)
             if (evidence->event_id == details->evidence[j].event_id)
                 return false;
+        if (evidence->event_id == details->trigger_event_id)
+            trigger_retained = true;
     }
-    return true;
+    if (!trigger_retained)
+        return false;
+    uint64_t total = 0;
+    for (size_t i = 0; i < details->score_factor_count; ++i) {
+        const struct mon_score_factor *factor = &details->score_factors[i];
+        if (!factor->event_id || !memchr(factor->rule_id, '\0', sizeof(factor->rule_id)) ||
+            !memchr(factor->reason, '\0', sizeof(factor->reason)))
+            return false;
+        size_t evidence = 0;
+        while (evidence < details->evidence_count && details->evidence[evidence].event_id != factor->event_id)
+            ++evidence;
+        if (evidence == details->evidence_count)
+            return false;
+        total += factor->points;
+    }
+    return !details->score_factor_count || total == details->score;
 }

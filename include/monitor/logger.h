@@ -9,6 +9,7 @@
 #define MON_LOG_SCHEMA_VERSION 1
 
 struct mon_logger;
+struct mon_dispatched_alert;
 
 enum mon_log_sink_kind {
     MON_LOG_SINK_EVENTS = 0,
@@ -36,6 +37,13 @@ struct mon_logger_stats {
 
 struct mon_logger_config mon_logger_config_defaults(void);
 
+/* Share the nonzero run ID with alert dispatch for evidence linkage. Initialize
+ * *out to NULL and use paths in trusted private directories. Returns negative errno. */
+int mon_logger_open_for_run(struct mon_logger **out, const struct mon_logger_config *config,
+                            mon_u64 run_id);
+int mon_logger_log_dispatched_alert(struct mon_logger *logger, const struct mon_dispatched_alert *alert);
+
+/* Older signatures omit the shared run ID or use pre-dispatch findings. */
 struct mon_logger *mon_logger_open(const struct mon_logger_config *config);
 int mon_logger_log_event(struct mon_logger *logger, const struct mon_enriched_event *event);
 int mon_logger_log_alert(struct mon_logger *logger, const struct mon_alert *alert);

@@ -25,8 +25,10 @@ Use a deployment-defined cap for each active file, for example 16 MiB. When an a
 | `schema_version`, `alert_id`, `run_id` | Version `1`, canonical alert ID (`16 lowercase hex digits:decimal sequence`, identical to terminal output), and its 16-character run ID prefix. |
 | `emitted_monotonic_ns`, `wall_time_unix_ns` | Monotonic emission timestamp and optional Unix wall time in nanoseconds. Missing wall time is `null`. |
 | `severity`, `score`, `explanation` | Uppercase severity and unsigned score supplied by the detector, plus the detection explanation. |
+| `trigger_event_id`, `correlation`, `ancestor`, `score_factors` | Optional detector metadata. Factors carry `event_id`, optional `rule_id`, awarded `points`, a `capped` flag and a `reason`. See [detector policy](detection.md). |
 | `rules` | Array of rule objects with `id` and optional `name` and `description`. |
 | `process` | `null` or an object with host `tgid`, optional `start_ns`, `comm`, `executable`, and `parent`. The parent object has `tgid` and optional `start_ns`. Start times are in monotonic nanoseconds. |
+| `containment_identity` | Optional object with boot UUID `boot_id` and procfs `start_ticks`. See the [containment and action journal schema](containment.md). |
 | `evidence` | Array of objects with `event_id`, `phase` (`attempt`, `outcome`, or `unknown`), and `outcome` (`success`, `failure`, or `unknown`). An attempt always has an unknown outcome. The enclosing `run_id` scopes each evidence ID. |
 
 For non-UTF-8 text, the corresponding `<field>_hex` key carries the original bytes in lowercase hex. Use a lossless integer reader for timestamps and event IDs.

@@ -47,8 +47,13 @@ def verify(directory):
         assert ipv6["payload"]["destination_address"] == "::1"
         assert ipv4["payload"]["destination_port"] == ipv6["payload"]["destination_port"] == 4444
         assert partial["read_failed"] and partial["wire_flags"] == 2
-        assert set(partial["payload"]) == {"operation", "family", "protocol", "fd", "addr_len"}
+        assert set(partial["payload"]) == {
+            "operation", "family", "address_family", "connection_phase", "connection_outcome",
+            "protocol", "fd", "addr_len",
+        }
         assert partial["payload"]["protocol"] == "unknown"
+        assert partial["payload"]["connection_phase"] == "attempt"
+        assert partial["payload"]["connection_outcome"] == "unknown"
         assert set(partial["process"]) == {"tgid", "tid", "uid", "gid"}
         assert credentials["payload"] == {
             "operation": "setresuid", "requested": [

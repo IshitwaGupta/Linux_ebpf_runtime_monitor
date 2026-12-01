@@ -43,32 +43,28 @@ Join an alert reference on `(alert.run_id, evidence.event_id)` to `(event.run_id
 
 The relocated telemetry headers are under `include/monitor/`. Consumers include `monitor/event_processor.h` and use the project `include/` directory as the root. The canonical wire ABI and `mon_enriched_event` layout are unchanged.
 
-`monitor/monitor.h` includes the six telemetry and terminal headers, plus `rules.h`, `detector.h`, `logger.h`, and `config.h`. The rules, detector, and daemon configuration headers declare the teammate-side contracts. The logger adapter implements the existing public `mon_logger_config_defaults`, `mon_logger_log_event`, `mon_logger_flush`, `mon_logger_get_stats`, and `mon_logger_close` declarations.
+`monitor/monitor.h` exposes telemetry, rules, detection, logging, terminal, configuration and network activity. The daemon uses `monitor/detector.h` for scored findings and `monitor/config.h` for startup defaults and validation. The detector reuses the rule matcher in `monitor/rule_engine.h`. [Detector policy and verification](detection.md)
 
 - `src/alerts/finding_adapter.h` and `finding_adapter.c` expose `mon_finding_to_alert_details`. It maps the current public detector result to the payload accepted by the existing alert manager. It keeps the finding's severity and score, deduplicates rule and evidence IDs, resolves optional rule metadata through the caller's lookup, and carries process generation and immediate parent context. The trigger is retained as evidence when absent from the list. A finding that cannot fit the bounded output returns an error. A separately reported ancestor remains distinct from the immediate parent.
 - Evidence semantics come from a retained validated event, or from the optional immutable evidence lookup for an expired event. If both are unavailable, the original processor ID is retained with unknown semantics. The daemon can supply wall time separately. The alert manager assigns the delivery ID and monotonic emission timestamp.
-- `src/logging/logger_adapter.h` and `logger_adapter.c` implement the compatible public logger defaults, event logging, flush, statistics, and close APIs. The provisional `mon_logger_open_for_run` adds the required run ID. `mon_logger_log_dispatched_alert` accepts the manager's output and checks that its run ID matches. The adapter reuses the JSON builders and JSONL writer, supports independently enabled paths and per-sink flush, and checks owner-only directories and file permissions. It requires a nonzero file cap and mode `0600`. Rotation remains manual. Automatic rotation requests are rejected explicitly.
-- CMake registers `monitor_alerts`, `monitor_logging`, the public-header test, and the alert, logging, evidence-linkage and adapter tests. Daemon dispatch and startup remain separate integration work.
+- `monitor/logger.h` declares the implemented defaults, run-scoped open, event and dispatched-alert logging, flush, statistics and close APIs. The adapter checks the shared run ID and reuses the JSON builders and JSONL writer. Rotation is manual.
+- CMake runs the public-header, YAML engine, network activity, loader recovery, alert, logging, evidence-linkage and adapter tests. The daemon’s current dispatch path is in `src/prototype_output.c`.
 
 ```c
 int mon_finding_to_alert_details(struct mon_alert_details *out,
                                  const struct mon_alert *finding,
                                  const struct mon_finding_sources *sources);
 int mon_logger_open_for_run(struct mon_logger **out,
-                            const struct mon_logger_config *config, uint64_t run_id);
+                            const struct mon_logger_config *config, mon_u64 run_id);
 int mon_logger_log_dispatched_alert(struct mon_logger *logger,
                                     const struct mon_dispatched_alert *alert);
 ```
 
-With the provisional logger adapter, call `mon_logger_open_for_run` before BPF attachment with the same run ID passed to the alert manager. Append each accepted snapshot through `mon_logger_log_event` before dispatching any finding that cites it. Map the finding, submit it to the manager, and pass only `MON_ALERT_EMITTED` results to `mon_alert_print` and `mon_logger_log_dispatched_alert`. Keep the logger open through the collector drain, then close it with `mon_logger_close` and report flush or close failures.
+When using the logger adapter, call `mon_logger_open_for_run` before BPF attachment with the same run ID passed to the alert manager. Append each accepted snapshot through `mon_logger_log_event` before dispatching any finding that cites it. Map the finding, submit it to the manager, and pass only `MON_ALERT_EMITTED` results to `mon_alert_print` and `mon_logger_log_dispatched_alert`. Keep the logger open through the collector drain, then close it with `mon_logger_close` and report flush or close failures.
 
-### Decisions for Japtej and Arihant
+### Findings and dispatched alerts
 
-Rename the detector result in `monitor/detector.h` to `mon_detection_finding` and assign detector-specific names to its limits. Use one public `mon_alert` type for the dispatched object. In this review the public declarations retain their original names, and our delivery type is temporarily named `mon_dispatched_alert` so both headers compile together.
-
-Agree on carrying immutable per-evidence observation metadata keyed by original processor event ID so the adapter can preserve it after history expiry. Confirm the trigger is included in the detector's bounded evidence list and that the rule IDs and explanation remain available even when score factors are capped. The proposed owner of user-facing alert cooldown and deduplication is the existing alert manager. Arihant's detector retains correlation and score-factor deduplication.
-
-Agree on the run ID input for public logger open and standalone event formatting. Finalize which dispatched type the public logger and terminal entry points accept and the Version 1 file-cap and rotation policy. The public `mon_logger_open`, `mon_logger_log_alert`, `mon_format_event_json`, `mon_format_alert_json`, and `mon_print_alert` declarations await those decisions. The staged relocation leaves all of Japtej's public declarations intact.
+`mon_alert` carries detector findings. `mon_dispatched_alert` carries the run-scoped ID and delivery metadata. The detector preserves event types alongside evidence IDs for history expiry. The finding adapter keeps the trigger, rule IDs, factors and explanation. Runtime output uses `mon_alert_print` and the existing JSONL serializers. The earlier finding-only and implicit-run-ID presentation declarations have no runtime consumers.
 
 ## Verification and outstanding dependencies
 

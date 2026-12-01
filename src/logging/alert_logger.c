@@ -83,6 +83,39 @@ static int add_process(struct mon_json_record *record, size_t index, const void 
     return result;
 }
 
+static int add_containment_identity(struct mon_json_record *record, size_t index, const void *context)
+{
+    (void)index;
+    const struct mon_dispatched_alert *alert = context;
+    int result = add_text(record, "boot_id", alert->containment_boot_id);
+    if (!result)
+        result = mon_json_add_uint(record, "start_ticks", alert->containment_start_ticks);
+    return result;
+}
+
+static int add_score_factor(struct mon_json_record *record, size_t index, const void *context)
+{
+    const struct mon_score_factor *factor = &((const struct mon_score_factor *)context)[index];
+    int result = mon_json_add_uint(record, "event_id", factor->event_id);
+    if (!result)
+        result = add_optional_text(record, "rule_id", "rule_id_hex", factor->rule_id);
+    if (!result)
+        result = mon_json_add_uint(record, "points", factor->points);
+    if (!result)
+        result = mon_json_add_bool(record, "capped", factor->capped);
+    if (!result)
+        result = add_optional_text(record, "reason", "reason_hex", factor->reason);
+    return result;
+}
+
+static int add_ancestor(struct mon_json_record *record, size_t index, const void *context)
+{
+    (void)index;
+    const struct mon_process_id *id = context;
+    int result = mon_json_add_uint(record, "tgid", id->tgid);
+    return result ? result : mon_json_add_uint(record, "start_ns", id->start_ns);
+}
+
 int mon_alert_to_json(struct mon_json_record **out, const struct mon_dispatched_alert *alert)
 {
     if (!out || *out || !alert || !mon_alert_details_valid(&alert->details))
@@ -108,6 +141,15 @@ int mon_alert_to_json(struct mon_json_record **out, const struct mon_dispatched_
         result = add_text(record, "severity", mon_alert_severity_name(details->severity));
     if (!result)
         result = mon_json_add_uint(record, "score", details->score);
+    if (!result && details->trigger_event_id)
+        result = mon_json_add_uint(record, "trigger_event_id", details->trigger_event_id);
+    if (!result && details->correlation != MON_CORR_NONE)
+        result = add_text(record, "correlation", mon_alert_correlation_name(details->correlation));
+    if (!result && details->ancestor.tgid)
+        result = mon_json_add_object(record, "ancestor", add_ancestor, &details->ancestor);
+    if (!result && details->score_factor_count)
+        result = mon_json_add_object_array(record, "score_factors", details->score_factor_count,
+                                           add_score_factor, details->score_factors);
     if (!result)
         result = mon_json_add_object_array(record, "rules", details->rule_count, add_rule, details->rules);
     if (!result)
@@ -115,6 +157,8 @@ int mon_alert_to_json(struct mon_json_record **out, const struct mon_dispatched_
     if (!result)
         result = details->process.tgid ? mon_json_add_object(record, "process", add_process, &details->process) :
                                         mon_json_add_null(record, "process");
+    if (!result && alert->containment_boot_id[0])
+        result = mon_json_add_object(record, "containment_identity", add_containment_identity, alert);
     if (!result)
         result = mon_json_add_object_array(record, "evidence", details->evidence_count,
                                            add_evidence, details->evidence);

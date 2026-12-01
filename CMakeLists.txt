@@ -88,6 +88,7 @@ add_library(monitor_userspace STATIC
     src/event_decoder.c
     src/event_processor.c
     src/process_tracker.c
+    src/network_activity.c
     src/terminal.c
 )
 target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}")
@@ -95,6 +96,16 @@ target_include_directories(monitor_userspace SYSTEM PRIVATE "${UTHASH_INCLUDE_DI
 target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
 
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c>=0.15)
+pkg_check_modules(LIBYAML REQUIRED IMPORTED_TARGET yaml-0.1)
+
+add_library(monitor_rules STATIC
+    src/rules/rule_loader.c
+    src/rules/rule_engine.c
+    src/rules/detector.c
+)
+target_include_directories(monitor_rules PUBLIC "${shared_include_dir}")
+target_include_directories(monitor_rules SYSTEM PRIVATE "${UTHASH_INCLUDE_DIR}")
+target_link_libraries(monitor_rules PUBLIC monitor_userspace PkgConfig::LIBYAML)
 
 add_library(monitor_alerts STATIC
     src/alerts/alert_types.c
@@ -115,12 +126,20 @@ add_library(monitor_logging STATIC
 target_include_directories(monitor_logging PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/logging")
 target_link_libraries(monitor_logging PUBLIC monitor_alerts PRIVATE PkgConfig::JSONC)
 
-add_executable(runtime-monitor src/main.c)
-target_link_libraries(runtime-monitor PRIVATE monitor_userspace)
+add_library(monitor_containment STATIC src/containment.c src/process_identity.c)
+target_include_directories(monitor_containment PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(monitor_containment PRIVATE monitor_logging PkgConfig::JSONC)
+
+add_library(monitor_config STATIC src/config.c)
+target_link_libraries(monitor_config PUBLIC monitor_rules monitor_logging)
+
+add_executable(runtime-monitor src/main.c src/prototype_output.c)
+target_link_libraries(runtime-monitor PRIVATE monitor_config monitor_containment)
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
+target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
 add_dependencies(runtime-monitor monitor_bpf)
 
-foreach(target IN ITEMS monitor_userspace monitor_alerts monitor_logging runtime-monitor)
+foreach(target IN ITEMS monitor_userspace monitor_alerts monitor_logging monitor_rules monitor_containment monitor_config runtime-monitor)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
 endforeach()
 
@@ -135,22 +154,40 @@ if(BUILD_TESTING)
     add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
     add_executable(test_process_tracker tests/unit_tests/test_process_tracker.c)
     add_executable(test_event_processor tests/unit_tests/test_event_processor.c)
+    add_executable(test_rule_engine tests/unit_tests/test_rule_engine.c)
+    add_executable(test_network_activity tests/unit_tests/test_network_activity.c)
+    add_executable(test_loader_failures tests/unit_tests/test_loader_failures.c)
     add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
-    foreach(test_target IN ITEMS test_event_abi test_monitor_headers test_event_decoder test_process_tracker test_event_processor test_bpf_object)
+    foreach(test_target IN ITEMS test_event_abi test_monitor_headers test_event_decoder test_process_tracker test_event_processor test_rule_engine test_network_activity test_loader_failures test_bpf_object)
         target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
-        target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+        target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
     endforeach()
     target_link_libraries(test_bpf_object PRIVATE PkgConfig::LIBBPF)
     target_link_libraries(test_event_decoder PRIVATE monitor_userspace)
     target_link_libraries(test_process_tracker PRIVATE monitor_userspace)
     target_link_libraries(test_event_processor PRIVATE monitor_userspace)
+    target_link_libraries(test_rule_engine PRIVATE monitor_rules)
+    target_link_libraries(test_network_activity PRIVATE monitor_userspace)
+    target_link_libraries(test_loader_failures PRIVATE monitor_userspace)
+    target_link_options(test_loader_failures PRIVATE
+        "LINKER:--wrap=bpf_object__load" "LINKER:--wrap=bpf_map__update_elem"
+        "LINKER:--wrap=bpf_program__attach" "LINKER:--wrap=bpf_link__destroy")
+    target_compile_definitions(test_rule_engine PRIVATE MON_TEST_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
     add_dependencies(test_bpf_object monitor_bpf)
+    add_dependencies(test_loader_failures monitor_bpf)
 
     add_test(NAME event_abi COMMAND test_event_abi)
     add_test(NAME monitor_headers COMMAND test_monitor_headers)
     add_test(NAME event_decoder COMMAND test_event_decoder)
     add_test(NAME process_tracker COMMAND test_process_tracker)
     add_test(NAME event_processor COMMAND test_event_processor)
+    add_test(NAME rule_engine COMMAND test_rule_engine)
+    add_executable(test_detector tests/unit_tests/test_detector.c)
+    target_link_libraries(test_detector PRIVATE monitor_config)
+    target_compile_definitions(test_detector PRIVATE MON_TEST_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
+    target_compile_options(test_detector PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
+    add_test(NAME detector COMMAND test_detector)
+    add_test(NAME network_activity COMMAND test_network_activity)
     add_test(NAME daemon_help COMMAND runtime-monitor --help)
     add_test(NAME daemon_check_process COMMAND runtime-monitor --check-object --scope process)
     add_test(NAME daemon_check_all COMMAND runtime-monitor --check-object --scope all)
@@ -160,13 +197,14 @@ if(BUILD_TESTING)
              --object "${bpf_output_dir}/process_monitor.bpf.o")
     set_tests_properties(daemon_missing_object daemon_rejects_standalone PROPERTIES WILL_FAIL TRUE)
     add_test(NAME bpf_object COMMAND test_bpf_object "${linked_bpf_object}")
+    add_test(NAME loader_failures COMMAND test_loader_failures "${linked_bpf_object}")
     add_test(NAME bpf_map_relocations
              COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bpf_tests/check_linked_maps.sh"
                      "${LLVM_READELF}" "${linked_bpf_object}")
 
     foreach(suite IN ITEMS alerts logging alert_logging event_logging interface_adapters)
         add_executable(test_${suite} tests/unit_tests/test_${suite}.c)
-        target_compile_options(test_${suite} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+        target_compile_options(test_${suite} PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
         target_link_libraries(test_${suite} PRIVATE monitor_logging)
     endforeach()
     target_link_options(test_logging PRIVATE "LINKER:--wrap=write" "LINKER:--wrap=fsync" "LINKER:--wrap=close")
@@ -176,4 +214,30 @@ if(BUILD_TESTING)
     add_test(NAME event_logging COMMAND Python3::Interpreter
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_tests/test_event_logging.py" $<TARGET_FILE:test_event_logging>)
     add_test(NAME interface_adapters COMMAND test_interface_adapters)
+    add_test(NAME monitor_cli COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/test_monitor_cli.sh")
+    add_executable(test_containment tests/unit_tests/test_containment.c)
+    target_compile_options(test_containment PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
+    target_link_libraries(test_containment PRIVATE monitor_containment monitor_logging)
+    target_link_options(test_containment PRIVATE "LINKER:--wrap=mon_containment_admin_context")
+    add_test(NAME containment COMMAND test_containment)
+    set_tests_properties(containment PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
+    add_executable(test_prototype_output tests/unit_tests/test_prototype_output.c src/prototype_output.c)
+    target_include_directories(test_prototype_output PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_prototype_output PRIVATE monitor_config monitor_containment)
+    target_compile_options(test_prototype_output PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
+    add_test(NAME prototype_output COMMAND Python3::Interpreter
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_prototype_demo.py"
+             --fixture $<TARGET_FILE:test_prototype_output>)
+    add_executable(test_live_detection tests/unit_tests/test_live_detection.c src/prototype_output.c)
+    target_include_directories(test_live_detection PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_live_detection PRIVATE monitor_config monitor_containment)
+    target_link_options(test_live_detection PRIVATE "LINKER:--wrap=mon_containment_host_context")
+    target_compile_definitions(test_live_detection PRIVATE MON_TEST_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
+    target_compile_options(test_live_detection PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
+    add_test(NAME live_yaml_detection COMMAND Python3::Interpreter
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_live_detection.py"
+             $<TARGET_FILE:test_live_detection>)
+    add_test(NAME correlated_alert_pipeline COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_correlated_detection.py"
+             $<TARGET_FILE:test_live_detection> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
 endif()

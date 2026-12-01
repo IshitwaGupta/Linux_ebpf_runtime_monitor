@@ -2,6 +2,7 @@
 #define MON_LOGGING_JSONL_WRITER_H
 
 #include "json_writer.h"
+#include <stdio.h>
 
 struct mon_jsonl;
 struct mon_log_outputs;
@@ -17,6 +18,12 @@ int mon_log_add_run_id(struct mon_json_record *record, uint64_t run_id);
 int mon_jsonl_open(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);
 /* Checks that the containing directory is owner-only and syncs its entries. */
 int mon_jsonl_open_private(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);
+/* The caller retains the directory descriptor. */
+int mon_log_open_private_directory(const char *directory);
+int mon_jsonl_open_private_at(struct mon_jsonl **out, int directory_fd, const char *name,
+                             uint64_t max_file_bytes);
+/* Replay while holding the writer lock. Close the stream before appending. */
+int mon_jsonl_reader(const struct mon_jsonl *file, FILE **out);
 int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *record);
 /* On success, *bytes_written includes the trailing newline. */
 int mon_jsonl_append_counted(struct mon_jsonl *file, const struct mon_json_record *record,

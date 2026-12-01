@@ -128,6 +128,13 @@ static int add_network(struct mon_json_record *record, const struct mon_net_conn
     if (!result)
         result = add_text(record, "family", ipv6 ? "IPv6" : "IPv4");
     if (!result)
+        result = add_text(record, "address_family", ipv6 ? "IPv6" : "IPv4");
+    if (!result)
+        result = add_text(record, "connection_phase", "attempt");
+    if (!result)
+        result = add_text(record, "connection_outcome",
+                          net->semantics == MON_NET_SEM_ESTABLISHED ? "success" : "unknown");
+    if (!result)
         result = add_text(record, "protocol", "unknown");
     if (!result)
         result = mon_json_add_int(record, "fd", net->fd);
