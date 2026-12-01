@@ -16,8 +16,10 @@ Usage: monitor COMMAND [OPTIONS]
                    Start a dedicated transient systemd service.
   start --dashboard --log-dir PATH [--background] [--dashboard-port PORT]
                    Start live capture and the password-protected loopback dashboard.
-  stop             Stop this checkout's managed background service.
-  status           Show managed background status and configured log paths.
+  stop [--log-dir PATH]
+                   Stop this checkout's managed background service.
+  status [--log-dir PATH]
+                   Show managed background status and its actual log paths.
   events [--follow] [--file PATH]
                    Read the event JSONL log.
   alerts [--follow] [--file PATH]
@@ -31,6 +33,10 @@ Usage: monitor COMMAND [OPTIONS]
                    Show the journal state and current process observation.
   quarantine | release | terminate --alert ID [--log-dir DIR] --approve
                    Apply one administrator-approved action to an alerted process.
+  sandbox run --demo checks|wall|cpu [--log-dir DIR] --approve
+                   Execute the bundled harmless fixture in the analysis sandbox.
+  sandbox status [--log-dir DIR]
+                   Read the sandbox journal.
 
 Start options: --scope process|all, --object PATH, --pid TGID, --verbose,
                --process-context, --check-object (offline, foreground only),
@@ -76,7 +82,7 @@ manager_identity() {
 # is informational only. systemd owns signaling and PID lifetime handling.
 read_service() {
     local properties key value id= description= transient= type= load_state=
-    active_state= main_pid=
+    active_state= main_pid= service_log_dir=
     properties=$(systemctl "$manager" --no-ask-password show \
         --property=Id,Description,Transient,Type,LoadState,ActiveState,MainPID -- "$unit") ||
         die "cannot query the $manager systemd manager"
@@ -94,9 +100,15 @@ read_service() {
     if [[ $load_state == not-found ]]; then
         return 3
     fi
-    [[ $load_state == loaded && $id == "$unit" && $description == "$identity" && \
+    [[ $load_state == loaded && $id == "$unit" && ${description%%:*} == "$identity" && \
        $transient == yes && ( $type == exec || $type == notify ) && -n $active_state ]] ||
         die "refusing to manage an unrecognized service: $unit"
+    if [[ $description == *:* ]]; then
+        local encoded=${description#*:}
+        [[ $encoded =~ ^([0-9a-f]{2})+$ && $encoded == 2f* ]] ||
+            die "invalid log directory metadata for $unit"
+        printf -v service_log_dir '%b' "$(sed 's/../\\x&/g' <<< "$encoded")"
+    fi
     case $active_state in
         inactive|failed) return 3 ;;
         *) return 0 ;;
@@ -129,8 +141,14 @@ start_daemon() {
             --log-dir|--demo-root)
                 need_value "$@"
                 [[ -d $2 ]] || die "not a directory: $2"
-                if [[ $1 == --log-dir ]]; then log_dir=$2; else demo=true; fi
-                args+=("$1" "$2"); shift 2 ;;
+                if [[ $1 == --log-dir ]]; then
+                    log_dir=$(realpath -ms -- "$2") || die 'cannot normalize log directory'
+                    args+=("$1" "$log_dir")
+                else
+                    demo=true
+                    args+=("$1" "$2")
+                fi
+                shift 2 ;;
             --rules-dir)
                 need_value "$@"
                 [[ -d $2 || ( -f $2 && -r $2 ) ]] || die "cannot read rules: $2"
@@ -187,6 +205,10 @@ start_daemon() {
     fi
 
     manager_identity
+    local description=$identity
+    if [[ -n $log_dir ]]; then
+        description+=:"$(printf '%s' "$log_dir" | od -An -v -tx1 | tr -d '[:space:]')"
+    fi
     command -v systemd-run >/dev/null || die 'background start requires systemd-run'
     local -a timeouts=()
     if $dashboard; then
@@ -195,7 +217,7 @@ start_daemon() {
         "$lock" --nonblock "$root" true || die 'a monitor is already running for this checkout'
     fi
     systemd-run "$manager" --no-ask-password --quiet --collect --expand-environment=no --unit="$unit" \
-        --description="$identity" --service-type="$service_type" --working-directory="$PWD" \
+        --description="$description" --service-type="$service_type" --working-directory="$PWD" \
         --property=KillMode="$kill_mode" "${timeouts[@]}" -- "${command[@]}" ||
         die 'background start failed; check systemd and daemon permissions'
     if $dashboard; then
@@ -445,6 +467,33 @@ containment() {
     exec "$daemon" "${args[@]}"
 }
 
+sandbox_command() {
+    local action=${1:-} directory=$root/logs demo= approve=false runner daemon
+    [[ $action == run || $action == status ]] || usage_error 'sandbox expects run or status'
+    shift
+    while (( $# )); do
+        case $1 in
+            --log-dir) need_value "$@"; directory=$2; shift 2 ;;
+            --demo) need_value "$@"; demo=$2; shift 2 ;;
+            --approve) approve=true; shift ;;
+            *) usage_error "unknown sandbox option: $1" ;;
+        esac
+    done
+    if [[ $action == status ]]; then
+        [[ -z $demo ]] && ! $approve || usage_error 'sandbox status accepts only --log-dir'
+        read_log "$directory/sandbox.jsonl"
+        return
+    fi
+    [[ $demo == checks || $demo == wall || $demo == cpu ]] ||
+        usage_error 'choose --demo checks, wall or cpu'
+    $approve || usage_error 'sandbox run requires explicit --approve'
+    (( EUID == 0 )) || die 'sandbox run requires an administrator-run CLI'
+    daemon=${MONITOR_DAEMON:-$root/build/runtime-monitor}
+    runner=$(dirname -- "$daemon")/runtime-monitor-sandbox
+    [[ -x $runner ]] || die "sandbox launcher is not executable: $runner (build it with make daemon)"
+    exec "$runner" --demo "$demo" --log-dir "$directory" --approve
+}
+
 command_name=${1:-help}
 if (( $# )); then shift; fi
 case $command_name in
@@ -453,24 +502,38 @@ case $command_name in
         usage ;;
     start) start_daemon "$@" ;;
     stop|status)
-        (( $# == 0 )) || usage_error "$command_name takes no arguments"
-        if [[ $command_name == status ]]; then
-            printf 'Events log: %s\nAlerts log: %s\n' "$events_path" "$alerts_path"
+        expected_log_dir=
+        if (( $# )); then
+            [[ $# == 2 && $1 == --log-dir ]] || usage_error "$command_name accepts only --log-dir"
+            need_value "$@"
+            expected_log_dir=$(realpath -ms -- "$2") || die 'cannot normalize log directory'
         fi
         manager_identity
         if ! read_service; then
+            if [[ $command_name == status ]]; then
+                printf 'Events log: %s\nAlerts log: %s\n' "$events_path" "$alerts_path"
+            fi
             printf 'No managed background service is running. Foreground runs use terminal controls.\n'
             exit 3
         fi
+        [[ -z $expected_log_dir || $expected_log_dir == "$service_log_dir" ]] ||
+            die 'the managed service does not report that log directory'
         if [[ $command_name == stop ]]; then
             systemctl "$manager" --no-ask-password stop -- "$unit" || die "could not stop $unit"
             printf 'Stopped %s.\n' "$unit"
         else
+            if [[ -n $service_log_dir ]]; then
+                events_path=$service_log_dir/events.jsonl
+                alerts_path=$service_log_dir/alerts.jsonl
+                printf 'Sandbox log: %s\n' "$service_log_dir/sandbox.jsonl"
+            fi
+            printf 'Events log: %s\nAlerts log: %s\n' "$events_path" "$alerts_path"
             printf 'Background service: %s (%s, PID %s)\n' "$unit" "$active_state" "${main_pid:-unknown}"
         fi ;;
     events) read_log "$events_path" "$@" ;;
     alerts) read_log "$alerts_path" "$@" ;;
     network) read_network "$@" ;;
+    sandbox) sandbox_command "$@" ;;
     quarantine|release|terminate) containment "$command_name" "$@" ;;
     containment)
         [[ ${1:-} == status ]] || usage_error 'use containment status or quarantine, release, terminate'

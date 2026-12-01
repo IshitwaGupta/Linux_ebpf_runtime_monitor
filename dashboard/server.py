@@ -77,8 +77,8 @@ def g(d, *keys):
 
 
 class Data:
-    def __init__(s, ev, al):
-        s.ev, s.al = ev, al
+    def __init__(s, ev, al, sandbox=None):
+        s.ev, s.al, s.sandbox = ev, al, sandbox
 
     def refresh(s):
         s.ev.poll(); s.al.poll()
@@ -88,6 +88,19 @@ class Data:
             m, w = a.get("emitted_monotonic_ns"), a.get("wall_time_unix_ns")
             if isinstance(m, int) and isinstance(w, int):
                 s.off[a.get("run_id")] = w - m
+
+    def sandbox_sessions(s, _):
+        if s.sandbox is None:
+            return {"rows": [], "error": None}
+        s.sandbox.poll()
+        latest = {}
+        for record in reversed(s.sandbox.recs):
+            session = record.get("session_id")
+            if isinstance(session, str):
+                latest.setdefault(session, record)
+            if len(latest) >= 200:
+                break
+        return {"rows": list(latest.values()), "error": s.sandbox.err}
 
     def wall_ms(s, run, mono):
         o = s.off.get(run)
@@ -218,7 +231,7 @@ def make_handler(data, allowed_hosts, token=None):
     static = {"/": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
               "/app.js": ("app.js", "application/javascript; charset=utf-8")}
     api = {"/api/summary": lambda a: data.summary(), "/api/events": data.events, "/api/alerts": data.alerts,
-           "/api/processes": data.processes, "/api/network": data.network}
+           "/api/processes": data.processes, "/api/network": data.network, "/api/sandbox": data.sandbox_sessions}
     authorization = b"Basic " + base64.b64encode(f"monitor:{token}".encode()) if token else None
 
     class H(BaseHTTPRequestHandler):
@@ -274,18 +287,24 @@ def main():
     p.add_argument("--max-records", type=int, default=50000, help="records kept in memory per file")
     p.add_argument("--events-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument("--alerts-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--sandbox", help="Sandbox journal path (defaults beside the event log)")
+    p.add_argument("--sandbox-fd", type=int, help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.host not in ("127.0.0.1", "localhost"):
         sys.exit("refusing to bind to non-loopback address")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("warning: running as root is not required; consider an unprivileged user", file=sys.stderr)
     token = os.environ.pop("MONITOR_DASHBOARD_TOKEN", None)
-    if a.events_fd is not None or a.alerts_fd is not None:
+    if a.events_fd is not None or a.alerts_fd is not None or a.sandbox_fd is not None:
         if a.events_fd is None or a.alerts_fd is None or not token or os.geteuid() == 0:
             p.error("managed dashboard needs two log descriptors, a password and an ordinary user")
         os.fstat(a.events_fd)
         os.fstat(a.alerts_fd)
-    data = Data(Tail(a.events, a.max_records, a.events_fd), Tail(a.alerts, a.max_records, a.alerts_fd))
+        if a.sandbox_fd is not None:
+            os.fstat(a.sandbox_fd)
+    sandbox_log = a.sandbox or os.path.join(os.path.dirname(a.events), "sandbox.jsonl")
+    data = Data(Tail(a.events, a.max_records, a.events_fd), Tail(a.alerts, a.max_records, a.alerts_fd),
+                Tail(sandbox_log, min(a.max_records, 2000), a.sandbox_fd))
     hosts = {f"127.0.0.1:{a.port}", f"localhost:{a.port}"}
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts, token))
     print(f"Dashboard: http://127.0.0.1:{a.port}\n events: {a.events}\n alerts: {a.alerts}\nCtrl+C to stop")

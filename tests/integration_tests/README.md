@@ -4,6 +4,23 @@ The standalone filesystem and network scripts generate manual telemetry. Use the
 
 The smoke test verifies process activity first, then filesystem, loopback, and the credential request if the kernel supports its hook. It uses an unprivileged fixture process and keeps its output in a private ignored build directory.
 
+## Complete prototype demonstration
+
+Run from the repository root as an ordinary user in a native Ubuntu terminal. Authenticate sudo in that terminal before starting the live checks.
+
+```bash
+cmake -S . -B build/live-prototype -DCMAKE_BUILD_TYPE=Release
+cmake --build build/live-prototype -j4
+ctest --test-dir build/live-prototype --output-on-failure
+sudo -v
+python3 -B tests/integration_tests/verify_live_prototype.py \
+  build/live-prototype/runtime-monitor --approve-containment
+```
+
+The harness attaches the all-events monitor for a bounded capture. It starts one disposable copy of Bash as the ordinary user, opens a harmless fixture file and connects to a listener on IPv4 loopback. The isolated YAML profile expects a CRITICAL score of 85 from exec, file and network evidence. File and network events record attempts with unknown outcomes. The harness checks alert delivery through the dashboard's loopback HTTP API, rejects an unapproved quarantine request, then verifies an approved stop and release through both procfs and the action journal.
+
+The harness prints a `dashboard/run.sh` command for the fixture-only JSONL snapshots. Run that command as the ordinary user and open `http://127.0.0.1:8765`. Select **Alerts**, open the correlated alert and follow its evidence IDs. The private daemon logs stay in the run's root-owned `private/` directory. The run directory also retains the daemon's `monitor.status` for attachment and shutdown diagnostics.
+
 ## Process tracker smoke test
 
 From the repository root, build the daemon as a regular user and authenticate sudo in the same terminal that will run the harness.

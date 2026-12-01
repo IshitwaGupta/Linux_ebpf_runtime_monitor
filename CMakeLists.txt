@@ -139,6 +139,19 @@ target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${lin
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
 add_dependencies(runtime-monitor monitor_bpf)
 
+add_library(monitor_sandbox STATIC sandbox/sandbox.c)
+target_include_directories(monitor_sandbox PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sandbox")
+add_executable(monitor-sandbox-demo sandbox/demo_workload.c)
+target_link_options(monitor-sandbox-demo PRIVATE -static)
+add_executable(runtime-monitor-sandbox sandbox/sandbox_test.c)
+target_link_libraries(runtime-monitor-sandbox PRIVATE monitor_sandbox monitor_logging)
+target_compile_definitions(runtime-monitor-sandbox PRIVATE MON_SANDBOX_DEMO_PATH="$<TARGET_FILE:monitor-sandbox-demo>")
+add_dependencies(runtime-monitor-sandbox monitor-sandbox-demo)
+add_dependencies(runtime-monitor runtime-monitor-sandbox)
+foreach(target IN ITEMS monitor_sandbox monitor-sandbox-demo runtime-monitor-sandbox)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+endforeach()
+
 foreach(target IN ITEMS monitor_userspace monitor_alerts monitor_logging monitor_rules monitor_containment monitor_config runtime-monitor)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
 endforeach()
@@ -215,6 +228,16 @@ if(BUILD_TESTING)
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_tests/test_event_logging.py" $<TARGET_FILE:test_event_logging>)
     add_test(NAME interface_adapters COMMAND test_interface_adapters)
     add_test(NAME monitor_cli COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/test_monitor_cli.sh")
+    add_test(NAME sandbox_cli COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_sandbox_cli.py"
+             $<TARGET_FILE:runtime-monitor-sandbox> $<TARGET_FILE:monitor-sandbox-demo>)
+    add_executable(test_sandbox tests/unit_tests/test_sandbox.c)
+    target_compile_options(test_sandbox PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
+    target_link_libraries(test_sandbox PRIVATE monitor_sandbox)
+    target_link_options(test_sandbox PRIVATE "LINKER:--wrap=clone" "LINKER:--wrap=geteuid")
+    add_dependencies(test_sandbox monitor-sandbox-demo)
+    add_test(NAME sandbox_fail_closed COMMAND test_sandbox $<TARGET_FILE:monitor-sandbox-demo>)
+    set_tests_properties(sandbox_fail_closed PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME managed_dashboard COMMAND Python3::Interpreter -B
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_managed_dashboard.py"
              "${CMAKE_CURRENT_SOURCE_DIR}/dashboard")

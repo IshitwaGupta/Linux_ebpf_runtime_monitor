@@ -68,7 +68,7 @@ def command(dashboard, port, directory, mock):
 def check(work, port):
     dashboard = work / "dashboard"
     shutil.copytree(DASHBOARD, dashboard)
-    directory = work / "logs"
+    directory = work / "custom log dir"
     directory.mkdir(mode=0o700)
     mock = work / "monitor.py"
     mock.write_text(MOCK_MONITOR)
@@ -109,10 +109,21 @@ def check(work, port):
                 assert get(port, path=path)[0] == 401
                 status, body = get(port, token, path)
                 assert status == 200 and json.loads(body)["rows"][0]["r"]["event_id"] == 2
+                append(directory / "sandbox.jsonl", {"session_id": "fixture", "status": "running"})
+                status, body = get(port, token, "/api/sandbox")
+                assert status == 200 and json.loads(body)["rows"][0]["status"] == "running"
+                append(directory / "sandbox.jsonl", {"session_id": "fixture", "status": "complete",
+                                                      "output": "PASS fixture"})
+                assert get(port, path="/api/sandbox")[0] == 401
+                status, body = get(port, token, "/api/sandbox")
+                assert status == 200 and json.loads(body)["rows"] == [
+                    {"session_id": "fixture", "status": "complete", "output": "PASS fixture"}
+                ]
 
                 duplicate = subprocess.run(args, capture_output=True, text=True, timeout=3)
                 assert duplicate.returncode != 0 and "already running" in duplicate.stderr
                 assert get(port, token)[0] == 200
+                token_file.unlink()
             finally:
                 if launch.poll() is None:
                     launch.terminate()

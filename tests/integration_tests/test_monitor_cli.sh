@@ -52,7 +52,7 @@ while [[ $1 != -- ]]; do
     shift
 done
 shift
-[[ -n $unit && $unit == "$description.service" && $type == exec && $expand == no && $kill_mode == control-group ]]
+[[ -n $unit && $unit == "${description%%:*}.service" && $type == exec && $expand == no && $kill_mode == control-group ]]
 [[ ! -e $MOCK_STATE/unit ]] || exit 1
 "$@"
 printf 'Id=%s\nDescription=%s\nTransient=yes\nType=%s\nLoadState=loaded\nActiveState=active\nMainPID=4242\n' \
@@ -259,4 +259,21 @@ expect_status 0 status
 expect_status 0 stop
 [[ $(wc -l <"$fixture/stopped") -eq 1 ]] || fail 'expected exactly one managed stop'
 expect_status 3 status
+mkdir -- "$fixture/custom log directory"
+expect_status 0 start --background --log-dir "$fixture/custom log directory/"
+expect_status 0 status --log-dir "$fixture/custom log directory"
+grep -Fxq "Events log: $fixture/custom log directory/events.jsonl" "$fixture/out"
+grep -Fxq "Alerts log: $fixture/custom log directory/alerts.jsonl" "$fixture/out"
+expect_status 1 stop --log-dir "$fixture"
+[[ -f $fixture/unit ]] || fail 'stop acted on a mismatching directory'
+expect_status 0 stop --log-dir "$fixture/custom log directory"
+expect_status 3 status
+expect_status 2 sandbox run --demo checks --log-dir "$fixture"
+expect_status 2 sandbox run --demo /tmp/unknown --approve
+if (( EUID != 0 )); then
+    expect_status 1 sandbox run --demo checks --log-dir "$fixture" --approve
+fi
+printf '%s\n' '{"status":"blocked"}' >"$fixture/sandbox.jsonl"
+expect_status 0 sandbox status --log-dir "$fixture"
+cmp -- "$fixture/sandbox.jsonl" "$fixture/out"
 printf 'Monitor CLI fixtures passed.\n'

@@ -89,6 +89,21 @@ const views = {
       `<tr data-i="${i}"><td>${esc(p.t ? new Date(p.t).toLocaleTimeString() : (p.last / 1e9).toFixed(3) + "s")}</td><td>${esc(p.tgid)}</td><td>${esc(p.comm)}</td><td>${esc(p.uid)}</td><td>${esc(p.parent_tgid)}</td><td>${p.count}</td><td>${esc(kv(p.types))}</td><td>${p.alerts || ""}</td><td>${p.exit_seen ? "yes" : ""}</td></tr>`));
     $("#view").insertAdjacentHTML("afterbegin", `<p class="note">Processes are keyed by PID and start time. An exit record is advisory and does not prove the process is gone.</p>`); },
   async quarantine() { $("#view").innerHTML = `<div class="card"><h2>Quarantine</h2><p class="note">Quarantine is still under development, so there is no data to show. This dashboard is read-only and will not change quarantine state.</p></div>`; },
+  async sandbox() {
+    const {rows, error} = await api("sandbox");
+    S.rows = rows;
+    $("#view").innerHTML = `<p class="note">Run a fixture from the CLI with administrator approval. Select a row to inspect the isolation settings and captured output.</p>`
+      + (error ? `<p class="note">Sandbox journal: ${esc(error)}</p>` : "")
+      + table(["Time", "Profile", "Status", "Isolation", "Result", "Logs"], rows.map((row, i) => {
+        const result = row.result;
+        const outcome = result?.error || (result?.signal ? `Signal ${result.signal}` :
+          result && result.exit_code >= 0 ? `Exit ${result.exit_code}` : "");
+        const time = row.wall_time_unix_ns ? new Date(row.wall_time_unix_ns / 1e6).toLocaleTimeString() : "";
+        return `<tr data-i="${i}"><td>${esc(time)}</td><td>${esc(row.profile)}</td><td>${esc(row.status)}</td>
+          <td>${esc(result?.isolation_ready ? "Ready" : result ? "Unavailable" : "Pending")}</td><td>${esc(outcome)}</td>
+          <td>${row.output || row.output_hex ? "Captured" : "—"}${result?.output_truncated ? " (truncated)" : ""}</td></tr>`;
+      }));
+  },
 };
 
 async function render() {
@@ -96,7 +111,7 @@ async function render() {
     S.sum = await api("summary");
     const ok = !S.sum.files.events.error; $("#status").textContent = ok ? "live " + new Date().toLocaleTimeString() : "events log: " + S.sum.files.events.error; $("#status").className = "pill " + (ok ? "ok" : "bad");
     fill("#type", Object.keys(S.sum.types), "All event types"); fill("#sev", Object.keys(S.sum.severity).sort((a, b) => b.localeCompare(a)), "All severities");
-    $("#type").hidden = !["events"].includes(S.tab); $("#sev").hidden = S.tab !== "alerts"; $("#q").hidden = ["overview", "quarantine"].includes(S.tab);
+    $("#type").hidden = !["events"].includes(S.tab); $("#sev").hidden = S.tab !== "alerts"; $("#q").hidden = ["overview", "quarantine", "sandbox"].includes(S.tab);
     for (const id of netInputs) $(id).hidden = S.tab !== "network";
     await views[S.tab]();
   } catch (e) { $("#status").textContent = "error: " + e.message; $("#status").className = "pill bad"; }

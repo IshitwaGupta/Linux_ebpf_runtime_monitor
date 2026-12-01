@@ -17,6 +17,8 @@ Run `bin/monitor help` from a native Ubuntu checkout. The CLI uses the existing 
 | `monitor network restrict list` / `remove --handle N [--apply]` / `clear [--apply]` | Lists managed handles, removes one restriction, or clears the dedicated table. |
 | `monitor containment status --alert ID [--log-dir DIR]` | Reports an alert's containment state and current process observation. |
 | `monitor quarantine` / `release` / `terminate --alert ID [--log-dir DIR] --approve` | Performs one explicitly approved, identity-checked pidfd action. See [containment](containment.md). |
+| `monitor sandbox run --demo checks\|wall\|cpu [--log-dir DIR] --approve` | Runs the bundled harmless fixture after administrator approval. |
+| `monitor sandbox status [--log-dir DIR]` | Reads the sandbox journal. See [sandbox demonstration](../sandbox/README.md). |
 
 `start` accepts the daemon's `--scope process|all`, `--object PATH`, `--pid TGID`, `--verbose`, `--process-context`, `--log-dir PATH`, `--demo-root PATH`, `--rules-dir PATH`, `--config PATH` and `--check-object` options. `--pid` filters the daemon's display. The daemon defaults to `--scope process`. `--check-object` is an offline foreground check. [Detector YAML policy](detection.md)
 
@@ -47,11 +49,13 @@ sudo cat "$PWD/logs/live/dashboard-token"
 Open `http://127.0.0.1:8765` and sign in as `monitor` with the printed password. Both programs must be ready before managed startup succeeds. The browser refreshes every five seconds by default and reads the daemon's actual event and alert files. The dashboard runs as the user who invoked sudo, with read-only descriptors for those two private files.
 
 ```bash
-sudo bin/monitor status
-sudo bin/monitor stop
+sudo bin/monitor status --log-dir "$PWD/logs/live"
+sudo bin/monitor stop --log-dir "$PWD/logs/live"
 ```
 
 Stop shuts down both programs and preserves the JSONL logs. The dashboard password expires with the session. For a foreground session, omit `--background` and stop with Ctrl+C. Use `--dashboard-port 8766` if another program is listening on the default port. Startup releases the checkout lock and cleans up its children on failure. The lock is shared across live CLI starts from the same checkout, including starts with different log directories.
+
+Managed status prints the paths recorded by the service at startup. An explicit `--log-dir` makes status or stop reject a directory mismatch. Both commands also accept no log directory argument.
 
 Use the live log directory when checking or applying an approved containment action. If a process is held, release it before ending a demonstration.
 

@@ -98,8 +98,9 @@ def open_private(path, stack):
     return fd
 
 
-def open_log(directory, name, stack):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+def open_log(directory, name, stack, create=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(name, flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
     stack.callback(os.close, fd)
     info = os.fstat(fd)
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
@@ -145,6 +146,7 @@ def run(uid, port, log_dir, monitor_args):
             wait_ready(stop, monitor, attached.is_set, "live monitor did not attach")
             events = open_log(directory, "events.jsonl", stack)
             alerts = open_log(directory, "alerts.jsonl", stack)
+            sandbox = open_log(directory, "sandbox.jsonl", stack, create=True)
             token = secrets.token_urlsafe(24)
             identity = {} if (uid, account.pw_gid) == (os.geteuid(), os.getegid()) else {
                 "user": uid, "group": account.pw_gid, "extra_groups": [],
@@ -152,9 +154,10 @@ def run(uid, port, log_dir, monitor_args):
             dashboard = subprocess.Popen(
                 [DASHBOARD / "run.sh", "--port", str(port),
                  "--events", log_dir / "events.jsonl", "--alerts", log_dir / "alerts.jsonl",
+                 "--sandbox", log_dir / "sandbox.jsonl", "--sandbox-fd", str(sandbox),
                  "--events-fd", str(events), "--alerts-fd", str(alerts)],
                 start_new_session=True,
-                pass_fds=(events, alerts),
+                pass_fds=(events, alerts, sandbox),
                 env={"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "MONITOR_DASHBOARD_TOKEN": token},
                 **identity,
             )
@@ -179,7 +182,8 @@ def run(uid, port, log_dir, monitor_args):
             if output is not None:
                 output.join()
             if token_published:
-                os.unlink(TOKEN_FILE, dir_fd=directory)
+                with suppress(FileNotFoundError):
+                    os.unlink(TOKEN_FILE, dir_fd=directory)
         if monitor is not None and monitor.returncode != 0:
             raise RuntimeError(f"live monitor shutdown returned {monitor.returncode}")
 
