@@ -75,6 +75,7 @@ static int add_conditions(struct mon_json_record *record, size_t index, const vo
     } clauses[] = {
         {"path_prefix", c->path_prefix_count, {c->path_prefixes, sizeof(c->path_prefixes[0]), NULL, NULL}},
         {"path_exact", c->exact_path_count, {c->exact_paths, sizeof(c->exact_paths[0]), NULL, NULL}},
+        {"image_exact", c->exact_image_count, {c->exact_images, sizeof(c->exact_images[0]), NULL, NULL}},
         {"comm", c->comm_count, {c->comms, sizeof(c->comms[0]), NULL, NULL}},
         {"destination_port", c->destination_port_count, {c->destination_ports, 0, port, NULL}},
         {"destination_address", c->destination_addr_count, {c->destination_addrs, 0, NULL, network}},

@@ -2,50 +2,58 @@
 
 Run from the repository root on native Ubuntu with kernel BTF. Build and run tests as an ordinary user. The commands marked `sudo` require administrator authorization. Use only the disposable workloads below and keep the session password and raw logs private.
 
-## Quick launcher
+## Professor demonstration
+
+In terminal 1, build and start one managed all-event session from the repository root. The launcher uses sudo to start the eBPF daemon and enable automatic containment for the bundled academic workload. The dashboard runs under your ordinary account.
 
 ```bash
 bin/monitor-demo prepare
 bin/monitor-demo start
+sudo cat "$PWD/logs/academic-demo/dashboard-token"
 ```
 
-The launcher uses `$PWD/logs/academic-demo`. Sign in with the printed instructions and open **Demo guide** in the sidebar. Use `bin/monitor-demo status` and `bin/monitor-demo stop` for that log directory. The bounded correlation fixture can be run separately with `bin/monitor-demo correlate --approve-containment` after stopping the managed session. The manual walkthrough below uses a fresh log directory and includes the network restriction and restoration steps.
+Open `http://127.0.0.1:8765/#threats`. Sign in as `monitor` with the session password. Keep the browser on **Threat Monitor**, with the refresh interval set to **Every 1s**.
 
-## 1. Build, start, and inspect
+In terminal 2, from the same checkout and as the same ordinary user, run:
 
 ```bash
-cmake -S . -B build
-cmake --build build --parallel 4
-ctest --test-dir build --output-on-failure
-bin/monitor start --check-object --scope all
-mkdir -p logs
-LOG_DIR=$(mktemp -d "$PWD/logs/demo.XXXXXX")
-sudo install -d -o root -g root -m 0700 "$LOG_DIR"
-sudo bin/monitor start --background --scope all --dashboard --log-dir "$LOG_DIR"
-sudo bin/monitor status --log-dir "$LOG_DIR"
-sudo cat "$LOG_DIR/dashboard-token"
+bin/monitor-demo test combined
 ```
 
-Open `http://127.0.0.1:8765` as user `monitor` with the printed session password. The startup or status output includes the transient unit name. Paste it into the following command to confirm `Collecting scope=all hooks=13` on the verified kernel.
+The command prints the disposable workload's PID. With the default policy, the staged execution scores **25 (MEDIUM)**. The test-file attempt about four seconds later brings the process to **50 (HIGH)**. About four seconds after that, a real localhost connection completes `CORR_001` and reaches **100 (CRITICAL)**. The monitor records the critical alert, and the supervisor uses the containment backend to stop the same process. The dashboard lists the verified stop under **Pending administrator reviews**.
 
-Use **Security rules** to inspect the daemon’s loaded YAML policy and **System health** for current RSS, sampled CPU, uptime, and hooks. The benchmark section is historical. The recorded-snapshot viewer shows historical logs without claiming a live session or an active policy.
+Open the pending finding to see the evidence timeline, the rules that matched, and the score contributions. Choose an action and confirm it:
+
+- **Release** resumes the original process. The terminal prints its PID again when it receives `SIGCONT`, and the workload exits four seconds later.
+- **Keep Quarantined** records the decision and verifies the process is still stopped. You can return to the case before its review window ends.
+- **Terminate** ends the original process. The backend verifies exit through its pidfd, and the workload command exits with status 137.
+
+Run the same test command again after releasing or terminating a case to show the other disposition. Keep the dashboard and monitor open throughout. **Quarantine** shows the recorded decisions and their verified outcomes. The supervisor attempts release at the roughly 150-second hold deadline and at supervised shutdown. The terminal watchdog has its own 175-second limit for the original process.
+
+The academic policy adds three rules to a runtime copy of the shipped rules while the mode is enabled. Production starts without `--academic-demo` use their normal policy. A stop suspends the process. The separate sandbox runner provides namespace isolation for its bundled workloads. [Containment safeguards](containment.md#academic-demonstration-mode)
+
+### Individual harmless workloads
+
+Run these from terminal 2 using the same session. The individual workloads do not qualify for the academic automatic action. Ordinary production rules can still report routine shell or temporary-file activity.
 
 ```bash
-read -r -p 'Managed systemd unit: ' UNIT
-sudo journalctl --unit "$UNIT" --no-pager -n 40
+bin/monitor-demo test benign
+bin/monitor-demo test execution
+bin/monitor-demo test file
+bin/monitor-demo test network
 ```
 
-Make a benign process chain and file read as your ordinary user.
+**Events**, **File activity**, and **Network** show live observations. **Security rules** shows the effective policies. **System health** shows uptime, attachment count and resource measurements.
+
+## Optional network restriction walkthrough
+
+Set the log directory and create a disposable directory for the HTTP fixture.
 
 ```bash
+LOG_DIR="$PWD/logs/academic-demo"
 FIXTURE=$(mktemp -d)
 printf '%s\n' 'runtime monitor demo' > "$FIXTURE/index.html"
-/bin/sh -c '/bin/cat "$1"; /bin/true' sh "$FIXTURE/index.html"
 ```
-
-Use **Overview** for activity counts, **Events** for exec and exit, **Processes** for parent PID and generation, and **File activity** for the fixture path. Ordinary shell and temporary-file rules may match. A rule hit is a scored observation. Use **Alerts** to inspect reasons, score factors, and evidence linked by run and event ID.
-
-## 2. Show network observation and an approved restriction
 
 Use a free, dedicated loopback port. The following example uses TCP port 18080. In another ordinary-user terminal run the listener, using the fixture directory printed by `printf '%s\n' "$FIXTURE"` in the first terminal.
 
@@ -77,9 +85,11 @@ sudo bin/monitor network restrict remove --handle "$HANDLE" --apply
 curl --noproxy '*' --fail --max-time 3 http://127.0.0.1:18080/
 ```
 
-Stop the fixture listener with Ctrl+C after connectivity returns. The **Network** tab shows attempts for the same destination before and during the restriction.
+Stop the fixture listener with Ctrl+C after connectivity returns, then remove its fixture directory. The **Network** tab shows attempts for the same destination before and during the restriction.
 
-## 3. Run and inspect the approved sandbox fixtures
+## Optional sandbox walkthrough
+
+Set `LOG_DIR="$PWD/logs/academic-demo"` if you skipped the network walkthrough.
 
 Run each profile explicitly. Open **Sandbox** and select the resulting rows to view isolation settings, results, and captured output.
 
@@ -94,37 +104,13 @@ sudo bin/monitor sandbox status --log-dir "$LOG_DIR"
 
 The checks profile exercises the private read-only root, writable scratch, disabled loopback, PID isolation, removed privileges, and resource limits. The CPU profile checks CPU limit enforcement. The wall profile checks that the runner enforces the deadline. See the [sandbox profile](../sandbox/README.md) for details.
 
-## 4. Demonstrate correlation and quarantine in a bounded capture
-
-Stop the managed monitor first so the standalone fixture can acquire the checkout lock. The harness starts a short real eBPF capture with a dedicated YAML policy and one harmless disposable process. It checks for a CRITICAL score of 85, linked exec/open/connect evidence and dashboard alert delivery. The explicit flag approves quarantine and release of that harness-owned process. The workload exits normally after release.
+## Finish and inspect
 
 ```bash
-sudo bin/monitor stop --log-dir "$LOG_DIR"
-sudo -v
-python3 -B tests/integration_tests/verify_live_prototype.py \
-  build/runtime-monitor --approve-containment
+bin/monitor-demo status
+bin/monitor-demo stop
 ```
 
-The harness prints the run directory and a command to view the fixture-only event and alert snapshots. To see the **Quarantine** tab in a managed session, start the monitor again with the same `private/` log directory from that run and use the new password. Close the standalone viewer first if it is using port 8765.
+The stop command targets the managed unit for the academic log directory. The JSONL files stay on disk. Check the unit journal for shutdown counts and the log directory for event rotation when needed. [Logging policy](logging.md)
 
-```bash
-read -r -p 'Harness run directory (absolute path): ' RUN_DIR
-sudo bin/monitor start --background --scope all --dashboard --log-dir "$RUN_DIR/private"
-sudo cat "$RUN_DIR/private/dashboard-token"
-read -r -p 'Harness alert ID: ' ALERT_ID
-sudo bin/monitor containment status --log-dir "$RUN_DIR/private" --alert "$ALERT_ID"
-sudo bin/monitor stop --log-dir "$RUN_DIR/private"
-```
-
-Open **Quarantine** before stopping. Its journal shows stop and continue signals accepted for the fixture, with the original alert and administrator history. The CLI status checks the current process identity and may report `exited` or `stale` after the disposable workload finishes. The dashboard shows the last recorded custody. Its command panel lists the exact approved action syntax. [Containment procedure](containment.md)
-
-## 5. Review retention and shutdown evidence
-
-After the managed session has stopped, check the original live directory for the active event file and, if it rolled over, `events.jsonl.1`. The automatic rollover threshold is 16 MiB. The archive only appears after rollover. Check the journal for shutdown counts, including kernel reservations dropped, invalid records, and output errors.
-
-```bash
-sudo ls -lh "$LOG_DIR"/events.jsonl*
-sudo journalctl --unit "$UNIT" --no-pager -n 60
-```
-
-The `logging` CTest exercises rollover without generating system-wide traffic. Alerts retain a separate manual retention policy. [Logging policy](logging.md)
+The older, standalone 85-point native harness remains available for regression verification in a separate test run. [Integration test runbook](../tests/integration_tests/README.md#complete-prototype-demonstration)

@@ -46,6 +46,8 @@ For a matching connection, the detector prefers `CORR_001`, then the generic exe
 
 Use `path_exact` for an absolute file or execution path that must match the entire observed string. It accepts one path or a list of alternatives. Missing and truncated paths cannot satisfy it. Matching uses the captured path and does not resolve links or relative paths.
 
+Managed dashboards receive a read-only descriptor for the daemon's current ranking. It refreshes every 500 milliseconds and carries up to 64 active, scored process generations ordered by their current assessment. Each assessment includes its score factors and evidence IDs. An unexpired correlation can raise a generation's rolling rule score. The dashboard polls every second by default and joins evidence to the current run. A dashboard opened on historical logs has no live ranking. The `image_exact` predicate matches a complete, known process image in the enriched event and lets the academic policy scope its file and network rules to the bundled workload.
+
 ## Alerts and verification
 
 Alerts preserve the existing run and alert IDs and evidence join keys. Optional fields include `trigger_event_id`, `correlation`, `correlation_pattern`, `ancestor`, and `score_factors` with event ID, points, cap status and reason. Security Rules uses the daemon's startup snapshot to show named patterns and stages that have enabled rules. Threat Investigation uses the logged pattern, process relationship, evidence links and score factors. A correlated alert can carry the same boot-scoped containment identity used by the administrator CLI when its triggering generation can be verified. [Alert JSONL](logging.md#structured-alert-records) · [Containment](containment.md)

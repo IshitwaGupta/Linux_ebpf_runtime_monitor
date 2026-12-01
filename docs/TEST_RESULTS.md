@@ -74,3 +74,21 @@ The zero-drop counts apply to these captures. Metadata read failures limit avail
 Daemon lifetime-average CPU usage was **0.3%**. Reported daemon RSS was **18,572 KiB**. No workload slowdown was observed in these preliminary trials. Three timings per condition and the available measurement details are insufficient to establish a performance improvement or an overhead bound.
 
 The supplied results omit the exact workload command and input size, trial order, background load, measurement interval and RSS sampling method. Keep these timings separate from the native functional harness. A reproducible evaluation still requires a recorded workload and inputs, repeated monitor-off and monitor-on trials across idle, normal and stress conditions, per-stage event loss, labeled detection precision/recall, and event-to-receipt and receipt-to-alert latency.
+
+## Academic live workflow verification
+
+The default and Release builds on x86-64 Linux `7.0.0-44-generic` used GCC 15.2.0, Clang 21.1.8, libbpf 1.6.3 and libyaml 0.2.5. All 34 registered checks passed in each build. The ordinary-user managed dashboard fixture ran separately with loopback access because the default sandbox denies IPv4 bind. Both offline BPF ELF checks also passed.
+
+- `academic_live_ranking` passed synthetic wire records through the C decoder, tracker, rules, correlator and risk snapshot writer. The dashboard reader observed the same process at MEDIUM 25, HIGH 50 and CRITICAL 100, then saw the rating expire. Assertions covered rank ordering, factor sums, and timestamped evidence links.
+- `academic_review` checked the authenticated and confirmed HTTP handler and its Unix review channel. The test signaled real disposable same-user children through the existing C backend and asserted their observed state and audit outcome. Its executable wraps administrator and initial-namespace admission. The test verifies stale identity, wrong workload and wrong run rejection, hold verification, Keep, Release, Terminate and orderly cleanup.
+- The ordinary-user workload completed its harmless file read and connected to its own ephemeral IPv4 loopback listener. These runs had no attached monitor.
+- Valgrind 3.26.0 found zero errors and zero retained allocations in the rule engine, detector, and C ranking fixture. The release ranking fixture ran 30 times in 1.78 seconds wall time, including Python and C process startup, snapshot publication, logging and dashboard joins. It is an offline fixture timing.
+
+```bash
+make -j4 test BUILD_DIR=build/academic-live
+make -j4 test BUILD_DIR=build/academic-live-release CMAKE_ARGS=-DCMAKE_BUILD_TYPE=Release
+/usr/bin/time -f 'Wall=%e s User=%U s System=%S s MaxRSS=%M KiB' \
+  ctest --test-dir build/academic-live-release --repeat until-fail:30 -R '^academic_live_ranking$'
+```
+
+The native demonstration was outside these checks. The verification workspace had no running monitor, had a read-only `/run`, and did not expose a native systemd system manager. Start the single academic session on the authorized native host to verify syscall capture through review in the browser. [Professor walkthrough](DEMO_GUIDE.md)

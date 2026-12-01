@@ -5,10 +5,12 @@ import base64
 from contextlib import ExitStack, suppress
 import fcntl
 import http.client
+import json
 import os
 from pathlib import Path
 import pwd
 import re
+import runpy
 import secrets
 import signal
 import socket
@@ -125,6 +127,11 @@ def publish_token(directory, token):
 
 
 def run(uid, port, log_dir, monitor_args):
+    demo = bool(monitor_args and monitor_args[0] == "--academic-demo")
+    if demo:
+        if os.geteuid() != 0 or uid < 1000 or uid == 65534:
+            raise RuntimeError("academic demo requires the root supervisor and an ordinary operator")
+        monitor_args = monitor_args[1:]
     account = pwd.getpwuid(uid)
     stop = threading.Event()
     attached = threading.Event()
@@ -142,19 +149,34 @@ def run(uid, port, log_dir, monitor_args):
         except BlockingIOError:
             raise RuntimeError("a monitor is already running for this checkout") from None
         directory = open_private(log_dir, stack)
+        control = None
+        if demo:
+            module = runpy.run_path(str(DASHBOARD / "demo_control.py"))
+            work = Path(f"/run/runtime-monitor-academic-{uid}")
+            demo_rules, staged = module["install"](stack, work, monitor_args[0])
+            monitor_args = [*monitor_args, "--rules-dir", str(demo_rules)]
         try:
             policy = None
             monitor_env = os.environ.copy()
             monitor_env.pop("MONITOR_DASHBOARD_POLICY_FD", None)
+            monitor_env.pop("MONITOR_LIVE_RISK_FD", None)
+            inherited = []
+            risk = None
+            if hasattr(os, "memfd_create"):
+                risk = os.memfd_create("monitor-risk", os.MFD_CLOEXEC)
+                stack.callback(os.close, risk)
+                inherited.append(risk)
+                monitor_env["MONITOR_LIVE_RISK_FD"] = str(risk)
             try:
                 policy = os.memfd_create("monitor-policy", os.MFD_CLOEXEC)
                 stack.callback(os.close, policy)
+                inherited.append(policy)
                 monitor_env["MONITOR_DASHBOARD_POLICY_FD"] = str(policy)
             except OSError:
                 pass
             monitor = subprocess.Popen(monitor_args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                        text=True, errors="replace", start_new_session=True,
-                                       pass_fds=() if policy is None else (policy,), env=monitor_env)
+                                       pass_fds=inherited, env=monitor_env)
             output = threading.Thread(target=read_monitor, args=(monitor.stderr, attached, attachment))
             output.start()
             wait_ready(stop, monitor, attached.is_set, "live monitor did not attach")
@@ -165,6 +187,22 @@ def run(uid, port, log_dir, monitor_args):
             descriptors = [events, alerts, sandbox, quarantine]
             session_args = ["--monitor-pid", str(monitor.pid),
                             "--scope", attachment["scope"], "--hooks", str(attachment["hooks"])]
+            if risk is not None:
+                risk_read = os.open(f"/proc/self/fd/{risk}", os.O_RDONLY)
+                stack.callback(os.close, risk_read)
+                descriptors.append(risk_read)
+                session_args += ["--risk-fd", str(risk_read)]
+            if demo:
+                if policy is None or risk is None or attachment["scope"] != "all":
+                    raise RuntimeError("academic demo needs all-event capture, risk and policy descriptors")
+                effective = json.loads(os.pread(policy, 2 << 20, 0))
+                broker, renderer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                stack.enter_context(broker)
+                stack.enter_context(renderer)
+                broker.setblocking(False)
+                control = module["DemoControl"](uid, monitor_args[0], log_dir, staged, effective, alerts, broker)
+                descriptors.append(renderer.fileno())
+                session_args += ["--review-fd", str(renderer.fileno())]
             if policy is not None:
                 try:
                     policy_read = os.open(f"/proc/self/fd/{policy}", os.O_RDONLY)
@@ -197,6 +235,8 @@ def run(uid, port, log_dir, monitor_args):
                 env={"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "MONITOR_DASHBOARD_TOKEN": token},
                 **identity,
             )
+            if demo:
+                renderer.close()
             wait_ready(stop, dashboard, lambda: dashboard_ready(port, token), "dashboard did not start")
             if monitor.poll() is not None:
                 raise RuntimeError("live monitor exited during dashboard startup")
@@ -206,6 +246,8 @@ def run(uid, port, log_dir, monitor_args):
             print(f"Live dashboard at http://127.0.0.1:{port} (username: monitor)", flush=True)
             print(f"Dashboard password file: {log_dir / TOKEN_FILE}", flush=True)
             while not stop.wait(0.1):
+                if control is not None:
+                    control.tick()
                 for name, child in (("monitor", monitor), ("dashboard", dashboard)):
                     if child.poll() is not None:
                         raise RuntimeError(f"{name} exited unexpectedly (status {child.returncode})")
@@ -214,7 +256,11 @@ def run(uid, port, log_dir, monitor_args):
         finally:
             with suppress(OSError):
                 notify("STOPPING=1")
-            stop_children(monitor, dashboard)
+            try:
+                if control is not None:
+                    control.close()
+            finally:
+                stop_children(monitor, dashboard)
             if output is not None:
                 output.join()
             if token_published:

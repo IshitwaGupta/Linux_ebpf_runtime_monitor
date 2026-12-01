@@ -10,6 +10,8 @@ usage() {
 Usage: bin/monitor-demo COMMAND
   prepare                         Build the monitor and run regressions.
   start                           Start live capture and the dashboard with sudo.
+  test benign|execution|file|network|combined
+                                  Run a harmless workload in the current demo session.
   status                          Show the managed demo service with sudo.
   stop                            Stop the managed demo service with sudo.
   correlate --approve-containment Run the bounded live fixture after stopping the
@@ -30,7 +32,23 @@ case ${1:-help} in
         mkdir -p -- "$checkout/logs"
         sudo install -d -o root -g root -m 0700 -- "$logs"
         exec sudo env MONITOR_DAEMON="$checkout/build/runtime-monitor" "$checkout/bin/monitor" start \
-            --background --scope all --dashboard --log-dir "$logs"
+            --background --scope all --dashboard --academic-demo --log-dir "$logs"
+        ;;
+    test)
+        [[ $# == 2 && $EUID -ne 0 ]] || { usage >&2; exit 2; }
+        work="/run/runtime-monitor-academic-$EUID"
+        [[ -x $work/staged && -x $work/activity ]] ||
+            { echo 'Start the academic dashboard session first.' >&2; exit 1; }
+        case $2 in
+            benign)
+                /usr/bin/cat -- /dev/null
+                /bin/true
+                ;;
+            combined) exec python3 -I "$checkout/dashboard/demo_watchdog.py" "$work/staged" ;;
+            execution) exec /usr/bin/env -i "$work/staged" "$2" ;;
+            file|network) exec /usr/bin/env -i "$work/activity" "$2" ;;
+            *) usage >&2; exit 2 ;;
+        esac
         ;;
     status|stop)
         [[ $# == 1 ]] || { usage >&2; exit 2; }

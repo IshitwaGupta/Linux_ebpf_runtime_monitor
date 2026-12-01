@@ -135,6 +135,14 @@ static void remove_alerts(char *directory, struct mon_log_outputs **logs)
 
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "containment")) {
+        allow_fixture = true;
+        return mon_containment_command(argc - 2, argv + 2);
+    }
+    if (argc == 2 && !strcmp(argv[1], "combined")) {
+        sleep(15);
+        return 0;
+    }
     bool preflight_only = argc == 2 && !strcmp(argv[1], "--preflight-only");
     assert(argc == 1 || preflight_only);
     if (geteuid() < 1000 || geteuid() == 65534)

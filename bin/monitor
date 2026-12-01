@@ -14,7 +14,7 @@ Usage: monitor COMMAND [OPTIONS]
   start            Run the daemon in the foreground. Ctrl+C stops it.
   start --background
                    Start a dedicated transient systemd service.
-  start --dashboard --log-dir PATH [--background] [--dashboard-port PORT]
+  start --dashboard --log-dir PATH [--background] [--dashboard-port PORT] [--academic-demo]
                    Start live capture and the password-protected loopback dashboard.
   stop [--log-dir PATH]
                    Stop this checkout's managed background service.
@@ -116,13 +116,14 @@ read_service() {
 }
 
 start_daemon() {
-    local background=false check_object=false dashboard=false demo=false scope=false
+    local background=false check_object=false dashboard=false demo=false scope=false academic=false only_all=true custom_rules=false
     local pid daemon log_dir= port=8765 port_set=false service_type=exec kill_mode=control-group lock guard
     local -a args=()
     while (( $# )); do
         case $1 in
             --background) background=true; shift ;;
             --dashboard) dashboard=true; shift ;;
+            --academic-demo) academic=true; shift ;;
             --dashboard-port)
                 need_value "$@"
                 [[ $2 =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 >= 1024 && $2 <= 65535 )) ||
@@ -133,6 +134,7 @@ start_daemon() {
             --scope)
                 need_value "$@"
                 [[ $2 == process || $2 == all ]] || usage_error '--scope must be process or all'
+                [[ $2 == all ]] || only_all=false
                 scope=true; args+=("$1" "$2"); shift 2 ;;
             --object)
                 need_value "$@"
@@ -150,6 +152,7 @@ start_daemon() {
                 fi
                 shift 2 ;;
             --rules-dir)
+                custom_rules=true
                 need_value "$@"
                 [[ -d $2 || ( -f $2 && -r $2 ) ]] || die "cannot read rules: $2"
                 args+=("$1" "$2"); shift 2 ;;
@@ -158,6 +161,7 @@ start_daemon() {
                 [[ -f $2 && -r $2 ]] || die "cannot read detector config: $2"
                 args+=("$1" "$2"); shift 2 ;;
             --pid)
+                only_all=false
                 need_value "$@"
                 [[ $2 =~ ^[0-9]+$ ]] || usage_error '--pid must be a positive 32-bit TGID'
                 pid=${2#"${2%%[!0]*}"}
@@ -174,6 +178,9 @@ start_daemon() {
     [[ -f $daemon && -x $daemon ]] || die "daemon is not executable: $daemon (build it with make daemon)"
     [[ $daemon == /* ]] || daemon=$PWD/$daemon
     local -a command=()
+    if $academic && { ! $dashboard || ! $only_all || $custom_rules; }; then
+        usage_error '--academic-demo requires the all-event dashboard, without --pid or --rules-dir'
+    fi
     if $dashboard; then
         ! $check_object && ! $demo || usage_error '--dashboard requires live monitoring'
         [[ -n $log_dir ]] || usage_error '--dashboard requires --log-dir'
@@ -185,8 +192,9 @@ start_daemon() {
         kill_mode=mixed
         local python
         python=$(command -v python3) || die 'dashboard startup requires Python 3'
-        command=("$python" -I "$root/dashboard/supervise.py" "$SUDO_UID" "$port" "$log_dir"
-                 "$daemon" "${args[@]}")
+        command=("$python" -I "$root/dashboard/supervise.py" "$SUDO_UID" "$port" "$log_dir")
+        ! $academic || command+=(--academic-demo)
+        command+=("$daemon" "${args[@]}")
     else
         ! $port_set || usage_error '--dashboard-port requires --dashboard'
         if $check_object; then

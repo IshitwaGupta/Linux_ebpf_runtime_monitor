@@ -49,6 +49,7 @@ const icon = name => `<svg aria-hidden="true" width="17" height="17" viewBox="0 
 const pages = {
   overview:["Command center", "Monitor runtime activity, investigate alerts, and review host safeguards."],
   events:["Live events", "Inspect the latest records from the kernel telemetry stream."],
+  threats:["Threat Monitor", "Follow current detector scores, evidence, and pending administrator reviews."],
   alerts:["Alerts", "Investigate scored findings and the evidence behind each alert."],
   processes:["Processes", "Review observed process generations, parent relationships, and activity."],
   files:["File activity", "Inspect attempted file opens and the paths supplied by their callers."],
@@ -228,6 +229,8 @@ function commands(rows) {
 }
 function outcome(record) {
   if (!record) return "—";
+  if (record.stage === "verified") return badge("Outcome verified", "good");
+  if (record.stage === "unconfirmed") return badge("Outcome unconfirmed", "warn");
   if (record.stage === "signal_sent") return badge("Signal accepted", "good");
   if (record.stage === "intent") return badge("Outcome pending", "warn");
   return badge((record.stage === "rejected" ? "Rejected" : "Failed") +
@@ -297,6 +300,30 @@ const views = {
       esc(p.tgid ?? "—") + " / " + esc(p.parent_tgid ?? "—"), number(p.count), number(p.alerts),
       esc(Number.isFinite(p.t) ? timestamp(p.t) : (p.last / 1e9).toFixed(3) + "s since boot"),
     ])), "Grouped by PID and process generation");
+  },
+  async threats(_health, _summary, model) {
+    const data = await api("threats");
+    const pending = data.pending.map(entry => {
+      const index = model.rows.push(entry) - 1;
+      const {alert} = entry;
+      return [action("review-case", index, alertTitle(alert)), esc(processName(alert.process) + " · PID " + alert.process.tgid),
+        severity(alert.severity), risk(alert), badge("Verified stopped", "warn"), esc(entry.review_seconds + " s")];
+    });
+    const rows = data.rows.map(row => {
+      const index = model.rows.push({row, events:data.events}) - 1;
+      const rules = [...new Set(row.score_factors.map(factor => factor.rule_id).filter(Boolean))];
+      return [action("risk-process", index, processName(row)), esc(row.tgid), severity(row.severity), risk(row),
+        esc(rules.join(", ") || "—"), esc(row.patterns.join(", ") || "—"),
+        row.containment === "leader_stopped" ? badge("Verified stopped", "warn") :
+          row.containment ? badge(human(row.containment), "info") : "—"];
+    });
+    return (data.review_error ? notice(data.review_error, true) : "") +
+      (data.review_enabled ? card("Pending administrator reviews", pending.length ?
+        table(["Finding", "Process", "Severity", "Risk", "State", "Review window"], pending)
+        : empty("No designated process is awaiting review.")) : "") +
+      card("Live process risk ranking", data.live ?
+        table(["Process", "PID", "Severity", "Score", "Matched rules", "Patterns", "Containment"], rows,
+          "No active process generations have a scored match.") : empty("Waiting for a fresh detector snapshot from a live managed session."));
   },
   async alerts(_health, _summary, model) {
     if (!state.policy && state.health?.policy_available) state.policy = (await api("rules")).policy;
@@ -439,7 +466,7 @@ function processDialog(p) {
       barList(Object.entries(p.types).map(([type, count]) => [eventName(type), count]))));
 }
 
-async function alertDialog(row) {
+async function alertDialog(row, review = null) {
   const {r, t} = row;
   dialogAlert = row;
   present("Investigating alert", empty("Loading correlated evidence…"));
@@ -481,7 +508,13 @@ async function alertDialog(row) {
     facts([["Alert ID", r.alert_id], ["Observed", timestamp(t)], ["Trigger record", r.trigger_event_id],
       ...(r.correlation_pattern ? [["Pattern", r.correlation_pattern]] : []), ["Run ID", r.run_id]]) +
     `<p class="muted">${esc(alertReason(r))}</p>`;
-  present(alertTitle(r), card("Finding and risk", alertSummary, "", badge("Read-only investigation", "info")) +
+  const choices = [["release", "Release"], ["keep", "Keep Quarantined"], ["terminate", "Terminate"]];
+  const controls = review ? card("Administrator decision",
+    `<p>The workload is verified stopped. The hold has a fixed review deadline.</p>
+    <div class="rule-status">${choices.map(([key, label]) =>
+      `<button type="button" class="button" data-review="${key}" data-case="${esc(r.alert_id)}">${label}</button>`).join("")}</div>
+    <p id="review-result" role="status"></p>`) : "";
+  present(alertTitle(r), controls + card("Finding and risk", alertSummary, "", badge("Read-only investigation", "info")) +
     processCard(r.process, r.containment_identity) +
     (r.ancestor ? card("Correlated ancestor", facts([["Parent PID", r.ancestor.tgid], ["Parent start (ns)", r.ancestor.start_ns],
       ["Name", r.ancestor.comm], ["Executable", r.ancestor.executable]])) : "") +
@@ -490,9 +523,30 @@ async function alertDialog(row) {
       "Event sequence and observation outcomes") +
     card("Matched rules", rules ? `<ul class="stack">${rules}</ul>` : empty("No rule details were logged.")) +
     (factors.length ? card("Score contributions", table(["Rule", "Reason", "Contribution", "Evidence"], factors)) : "") +
-    (r.containment_identity ? card("Administrator review", notice("This alert carries a containment identity. The CLI revalidates eligibility and live process identity before accepting an approved action."),
+    (r.containment_identity ? card("Administrator review", notice("This alert carries a boot-scoped process identity. The containment backend revalidates eligibility and identity before any approved action."),
       "", link("quarantine", "Containment workflow")) : ""));
 }
+function riskProcessDialog(entry) {
+  const {row, events} = entry;
+  dialogEvents = row.evidence_ids.map(id => events[id]).filter(Boolean)
+    .sort((a, b) => a.r.timestamp_monotonic_ns - b.r.timestamp_monotonic_ns);
+  dialogAlert = null;
+  const timeline = dialogEvents.map((event, i) => `<li>${action("evidence", i, eventName(event.r.event_type))}
+    <span class="row-sub">${esc(eventTime(event))} · PID ${esc(event.r.process?.tgid)}</span>
+    <p class="mono">${esc(eventDetail(event.r))}</p></li>`).join("");
+  const factors = row.score_factors.map(factor => [esc(factor.rule_id || "Correlation"),
+    esc(factor.reason), esc(factor.points + " pts" + (factor.capped ? " · capped" : "")), "#" + esc(factor.event_id)]);
+  present(processName(row) + " risk", card("Current detector assessment", risk(row) + facts([
+    ["PID", row.tgid], ["Severity", human(row.severity)], ["Patterns", row.patterns.join(", ") || "—"],
+    ["Containment", human(row.containment)]])) +
+    card("Score contributions", table(["Rule", "Reason", "Contribution", "Evidence"], factors)) +
+    card("Evidence timeline", timeline ? `<ol class="timeline">${timeline}</ol>` : empty("Evidence is outside the loaded event window.")));
+}
+
+function reviewCaseDialog(entry) {
+  return alertDialog({r:entry.alert, t:entry.alert.wall_time_unix_ns / 1e6}, entry);
+}
+
 async function containmentDialog(row) {
   present("Containment case", empty("Loading audit history…"));
   const current = dialogVersion;
@@ -505,7 +559,8 @@ async function containmentDialog(row) {
     ["Boot ID", detail.boot_id], ["Start ticks", detail.start_ticks], ["Identity source", detail.boot_id ? alias : null],
     ["Quarantine time", auditTime(detail.quarantine)], ["Score", detail.score], ["Severity", human(detail.severity)]]);
   const history = list(detail.history).map(entry => `<li>${label(human(entry.action), auditTime(entry))}${outcome(entry)}
-    <p class="muted">UID ${esc(entry.actor_uid ?? "—")} · Effective UID ${esc(entry.actor_euid ?? "—")} · Login UID ${esc(entry.actor_login_uid ?? "—")}</p>
+    <p>${esc(human(entry.observation))}</p>
+    <p class="muted">Operator UID ${esc(entry.operator_uid ?? "—")} · UID ${esc(entry.actor_uid ?? "—")} · Effective UID ${esc(entry.actor_euid ?? "—")} · Login UID ${esc(entry.actor_login_uid ?? "—")}</p>
     <p class="row-sub mono">Request ${esc(entry.request_id ?? "—")}${entry.signal ? " · Signal " + esc(entry.signal) : ""}</p></li>`).join("");
   present(detail.comm ? detail.comm + " containment case" : "Containment case",
     card("Process and recorded custody", report + `<p>${custodyStatus(detail)}</p>` +
@@ -544,20 +599,17 @@ async function sandboxDialog(row) {
 
 function demoGuide() {
   const start = "bin/monitor-demo prepare\nbin/monitor-demo start";
-  const observe = `fixture=$(mktemp)
-printf '%s\\n' 'runtime monitor demo' > "$fixture"
-/bin/sh -c '/bin/cat "$1"; /bin/true' sh "$fixture"
-rm -f -- "$fixture"`;
+  const observe = "bin/monitor-demo test benign\nbin/monitor-demo test execution\nbin/monitor-demo test file\nbin/monitor-demo test network";
   return card("Start a live session", `<p>Run from the checkout in a native Ubuntu terminal. The launcher prompts for sudo when starting live monitoring. Open the printed loopback URL and use the session password shown by the CLI instructions.</p>`
     + command(start), "Build, log, and monitor from the same checkout", link("overview", "Command center")) +
     `<div class="columns equal">${card("Observe a harmless workload", `<p>Run this as your ordinary user. Open Events and File activity to find the process and file observations. Network and credential syscall-entry records show attempts.</p>`
       + command(observe), "", link("events", "Live events"))}
       ${card("Inspect sandbox isolation", `<p>Use the active session log directory. The checks profile verifies isolation with the bundled workload after explicit approval.</p>`
       + command('sudo bin/monitor sandbox run --demo checks --log-dir "$PWD/logs/academic-demo" --approve'), "", link("sandbox", "Sandbox"))}</div>` +
-    card("Demonstrate correlation and containment", notice("Stop the managed session before running the bounded harness. The harness owns and releases the disposable fixture.")
-      + command("bin/monitor-demo stop\nbin/monitor-demo correlate --approve-containment") +
-      `<p class="muted">The isolated policy expects a persisted CRITICAL finding with score 85. Use the printed snapshot command to open its evidence. The full restart, network restriction, and restoration procedure is in docs/DEMO_GUIDE.md.</p>`,
-      "Requires explicit administrator approval", link("alerts", "Alert investigations")) +
+    card("Watch a live threat accumulate risk",
+      command("bin/monitor-demo test combined") +
+      `<p>Run the command in a second terminal while Threat Monitor is open. After the execution and test-file stages, the localhost connection completes CORR_001. Open the pending review to inspect its evidence and choose Release, Keep Quarantined, or Terminate.</p>`,
+      "Uses the live managed session", link("threats", "Threat Monitor")) +
     card("Finish the demo", command("bin/monitor-demo status\nbin/monitor-demo stop") +
       `<p class="muted">Stop runs only for the launcher’s own log directory. JSONL output stays on disk.</p>`);
 }
@@ -574,7 +626,7 @@ function present(title, content) {
   dialog.scrollTop = 0;
 }
 const detailActions = {
-  alert: alertDialog, event: eventDialog, process: processDialog, containment: containmentDialog, sandbox: sandboxDialog,
+  alert: alertDialog, "risk-process": riskProcessDialog, "review-case": reviewCaseDialog, event: eventDialog, process: processDialog, containment: containmentDialog, sandbox: sandboxDialog,
 };
 $("#view").addEventListener("click", async event => {
   const button = event.target.closest("button[data-action]");
@@ -596,6 +648,29 @@ $("#dialog-body").addEventListener("click", async event => {
   const button = event.target.closest("button");
   if (!button) return;
   try {
+    if (button.dataset.review) {
+      const choice = button.textContent.trim();
+      if (!window.confirm(choice + " for this verified workload?")) return;
+      const panel = $("#review-result"), version = dialogVersion;
+      const buttons = [...$("#dialog-body").querySelectorAll("button[data-review]")];
+      buttons.forEach(item => { item.disabled = true; });
+      try {
+        const response = await fetch("/api/review", {method:"POST",
+          headers:{"Content-Type":"application/json", "X-Monitor-Review":"confirm"},
+          body:JSON.stringify({alert_id:button.dataset.case, action:button.dataset.review})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Review failed");
+        if (version === dialogVersion) panel.textContent = "Verified outcome · " + human(result.outcome);
+        if (button.dataset.review === "keep" && version === dialogVersion)
+          buttons.forEach(item => { item.disabled = false; });
+      } catch (error) {
+        if (version === dialogVersion) {
+          panel.textContent = error.message;
+          buttons.forEach(item => { item.disabled = false; });
+        }
+      }
+      return;
+    }
     if (button.dataset.action === "evidence" && dialogEvents[Number(button.dataset.index)])
       eventDialog(dialogEvents[Number(button.dataset.index)], true);
     if (button.dataset.action === "back-alert" && dialogAlert) await alertDialog(dialogAlert);
@@ -611,7 +686,7 @@ $("#dialog-body").addEventListener("click", async event => {
   }
 });
 $("#close").addEventListener("click", () => $("#dlg").close());
-$("#dlg").addEventListener("close", () => { dialogVersion++; });
+$("#dlg").addEventListener("close", () => { dialogVersion++; render(true); });
 
 function fillOptions(selector, values, all, format = human) {
   const select = $(selector);

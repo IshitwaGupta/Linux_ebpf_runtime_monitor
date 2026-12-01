@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "dashboard_policy.h"
+#include "live_risk.h"
 #include "monitor/collector.h"
 #include "monitor/event_processor.h"
 #include "prototype_output.h"
@@ -139,11 +140,51 @@ static void feed_patterns(struct mon_collector *collector)
     assert(mon_network_activity_count(collector->network_activity) == 4);
 }
 
+static void rank_snapshot(const struct mon_prototype_output *output)
+{
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    mon_u64 timestamp = (mon_u64)now.tv_sec * UINT64_C(1000000000) + (mon_u64)now.tv_nsec;
+    int fd = mon_live_risk_descriptor();
+    assert(fd >= 0 && mon_live_risk_publish(fd, output, timestamp) == 0);
+    puts("SNAPSHOT");
+    assert(fflush(stdout) == 0 && getchar() == '\n');
+}
+
+static void feed_ranking(struct mon_collector *collector, struct mon_prototype_output *output,
+                         const char *root)
+{
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    mon_u64 timestamp = (mon_u64)now.tv_sec * UINT64_C(1000000000) + (mon_u64)now.tv_nsec;
+    struct mon_event_header hdr = {
+        .schema_version = MON_SCHEMA_VERSION, .pid = 44002, .tid = 44002,
+        .start_time_ns = timestamp - 100, .timestamp_ns = timestamp - 10, .flags = MON_FLAG_START_TIME_VALID,
+    };
+    char path[MON_MAX_PATH_LEN];
+    feed_exec(collector, hdr, "/tmp/another-score", "another");
+    hdr.pid = hdr.tid = 44001;
+    ++hdr.timestamp_ns;
+    assert(snprintf(path, sizeof(path), "%s/staged", root) < (int)sizeof(path));
+    feed_exec(collector, hdr, path, "staged");
+    rank_snapshot(output);
+    ++hdr.timestamp_ns;
+    assert(snprintf(path, sizeof(path), "%s/sensitive", root) < (int)sizeof(path));
+    feed_file(collector, hdr, path);
+    rank_snapshot(output);
+    ++hdr.timestamp_ns;
+    feed_net(collector, hdr, 45000);
+    rank_snapshot(output);
+    mon_detector_advance(output->detector, hdr.timestamp_ns + UINT64_C(31000000000));
+    rank_snapshot(output);
+}
+
 int main(int argc, char **argv)
 {
+    bool ranking = argc == 5 && !strcmp(argv[2], "--ranking");
     bool patterns = argc == 3 && !strcmp(argv[2], "--patterns");
     prove_fixture_identity = argc == 3 && !strcmp(argv[2], "--correlated");
-    assert(argc == 2 || patterns || prove_fixture_identity);
+    assert(argc == 2 || ranking || patterns || prove_fixture_identity);
     struct mon_event_processor_config config = {
         .tracker = {.capacity = 32, .idle_ttl_ns = UINT64_C(60000000000), .reorder_window_ns = UINT64_C(1000000)},
         .history_capacity = prove_fixture_identity ? 1 : 32,
@@ -151,7 +192,7 @@ int main(int argc, char **argv)
     struct mon_event_processor *processor = mon_event_processor_create(config);
     assert(processor);
     struct mon_prototype_output output = {0};
-    assert(mon_prototype_output_open_config(&output, argv[1], NULL, MON_TEST_RULES_DIR, processor) == 0);
+    assert(mon_prototype_output_open_config(&output, argv[1], NULL, ranking ? argv[3] : MON_TEST_RULES_DIR, processor) == 0);
     struct mon_detector_config policy = mon_detector_config_defaults();
     mon_dashboard_policy_publish(output.rules, &policy, output.run_id);
     struct mon_collector collector = {
@@ -159,8 +200,10 @@ int main(int argc, char **argv)
         .on_event = mon_prototype_output_event, .event_context = &output,
         .network_activity = output.network_activity, .network_run_id = output.run_id,
     };
-    if (patterns || prove_fixture_identity) {
-        if (patterns)
+    if (ranking || patterns || prove_fixture_identity) {
+        if (ranking)
+            feed_ranking(&collector, &output, argv[4]);
+        else if (patterns)
             feed_patterns(&collector);
         else
             feed_correlated(&collector);

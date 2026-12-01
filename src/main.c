@@ -19,6 +19,7 @@
 #include "monitor/loader.h"
 #include "containment.h"
 #include "dashboard_policy.h"
+#include "live_risk.h"
 #include "prototype_output.h"
 
 #ifndef MON_DEFAULT_BPF_OBJECT
@@ -127,8 +128,10 @@ static int parse_options(int argc, char **argv, struct mon_daemon_config *config
     return 0;
 }
 
-static int collect_until_stopped(struct mon_collector *collector, struct mon_detector *detector)
+static int collect_until_stopped(struct mon_collector *collector, struct mon_prototype_output *output)
 {
+    int risk = mon_live_risk_descriptor();
+    mon_u64 published = 0;
     while (!stop_requested) {
         int status = mon_collector_poll(collector, 250);
         if (status < 0 && status != -EINTR) {
@@ -139,7 +142,12 @@ static int collect_until_stopped(struct mon_collector *collector, struct mon_det
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
             mon_u64 timestamp = (mon_u64)now.tv_sec * UINT64_C(1000000000) + (mon_u64)now.tv_nsec;
             mon_event_processor_advance(collector->processor, timestamp);
-            mon_detector_advance(detector, timestamp);
+            mon_detector_advance(output->detector, timestamp);
+            if (risk >= 0 && timestamp - published >= UINT64_C(500000000)) {
+                if (mon_live_risk_publish(risk, output, timestamp))
+                    fputs("Could not publish live risk snapshot\n", stderr);
+                published = timestamp;
+            }
         }
     }
     return 0;
@@ -226,7 +234,7 @@ int main(int argc, char **argv)
     collecting = true;
     fprintf(stderr, "Collecting scope=%s hooks=%u\n",
             process_only ? "process" : "all", loader.link_count);
-    if (collect_until_stopped(&collector, output.detector) == 0)
+    if (collect_until_stopped(&collector, &output) == 0)
         exit_status = EXIT_SUCCESS;
 
 cleanup:

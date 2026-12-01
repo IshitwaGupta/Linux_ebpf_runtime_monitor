@@ -133,7 +133,7 @@ target_link_libraries(monitor_containment PRIVATE monitor_logging PkgConfig::JSO
 add_library(monitor_config STATIC src/config.c)
 target_link_libraries(monitor_config PUBLIC monitor_rules monitor_logging)
 
-add_executable(runtime-monitor src/main.c src/prototype_output.c src/dashboard_policy.c)
+add_executable(runtime-monitor src/main.c src/prototype_output.c src/dashboard_policy.c src/live_risk.c)
 target_link_libraries(runtime-monitor PRIVATE monitor_config monitor_containment)
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
@@ -141,6 +141,10 @@ add_dependencies(runtime-monitor monitor_bpf)
 
 add_library(monitor_sandbox STATIC sandbox/sandbox.c)
 target_include_directories(monitor_sandbox PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sandbox")
+add_executable(monitor-academic-workload demo/academic_workload.c)
+target_link_options(monitor-academic-workload PRIVATE -static)
+target_compile_options(monitor-academic-workload PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+add_dependencies(runtime-monitor monitor-academic-workload)
 add_executable(monitor-sandbox-demo sandbox/demo_workload.c)
 target_link_options(monitor-sandbox-demo PRIVATE -static)
 add_executable(runtime-monitor-sandbox sandbox/sandbox_test.c)
@@ -261,7 +265,7 @@ if(BUILD_TESTING)
     add_test(NAME prototype_output COMMAND Python3::Interpreter
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_prototype_demo.py"
              --fixture $<TARGET_FILE:test_prototype_output>)
-    add_executable(test_live_detection tests/unit_tests/test_live_detection.c src/prototype_output.c src/dashboard_policy.c)
+    add_executable(test_live_detection tests/unit_tests/test_live_detection.c src/prototype_output.c src/dashboard_policy.c src/live_risk.c)
     target_include_directories(test_live_detection PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_live_detection PRIVATE monitor_config monitor_containment)
     target_link_options(test_live_detection PRIVATE "LINKER:--wrap=mon_containment_host_context")
@@ -276,4 +280,12 @@ if(BUILD_TESTING)
     add_test(NAME japtej_detection_patterns COMMAND Python3::Interpreter -B
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_detection_patterns.py"
              $<TARGET_FILE:test_live_detection> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
+    add_test(NAME academic_live_ranking COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_academic_ranking.py"
+             $<TARGET_FILE:test_live_detection> $<TARGET_FILE:runtime-monitor> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard")
+    add_test(NAME academic_review COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_academic_review.py"
+             $<TARGET_FILE:test_containment> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard")
+    set_tests_properties(academic_live_ranking academic_review PROPERTIES TIMEOUT 25)
+    set_tests_properties(academic_review PROPERTIES SKIP_RETURN_CODE 77)
 endif()

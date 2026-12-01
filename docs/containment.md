@@ -9,11 +9,19 @@ Containment is a local administrator action against one alert ID. The collector 
 | `bin/monitor release --alert ID --log-dir DIR --approve` | Sends `SIGCONT` to an observed stopped process held under this alert ID. |
 | `bin/monitor terminate --alert ID --log-dir DIR --approve` | Sends `SIGKILL` to an observed stopped process with a recorded quarantine signal under this alert ID. |
 
-The default log directory is `logs/` under the checkout. The normal `bin/monitor status` still reports the managed systemd service. Keep the control directory owner-only and use the same journal for all actions on its alerts. A hold survives daemon exit. Release and termination use the journal identity, so they still work if the alert file has been rotated.
+The default log directory is `logs/` under the checkout. The normal `bin/monitor status` still reports the managed systemd service. Keep the control directory owner-only and use the same journal for all actions on its alerts. A manually requested hold survives daemon exit. Release and termination use the journal identity, so they still work if the alert file has been rotated.
 
 The read-only **Quarantine** dashboard tab shows the most recent cases from the containment journal, enriched with the matching security alert when it remains in the loaded alert log. Open **View history** for administrator UIDs, timestamps, and individual action outcomes. The last recorded state reflects journal entries, including accepted signals and pending intents. Run `sudo bin/monitor containment status --alert "$ALERT_ID" --log-dir "$LOG_DIR"` for a current process observation. Run an action from the table above with `sudo` and `--approve` only when you intend to approve it. Use the original quarantine alert ID for release or termination.
 
 For a daemon built outside `build/`, pass its path with `sudo env MONITOR_DAEMON=/absolute/path/to/runtime-monitor bin/monitor …`.
+
+## Academic demonstration mode
+
+`bin/monitor-demo start` explicitly starts the managed service with `--academic-demo`. Its root supervisor recognizes only a current-run `CORR_001` alert at or above the effective CRITICAL threshold with all three designated rules. It checks the staged executable's device and inode, exact combined-mode arguments, the operator's four UIDs, and the alert's procfs start tick. The existing C11 containment backend then checks the alert's boot and process identity, validates eligibility and signals through a pidfd. The dashboard shows a pending review only while the original leader is observed stopped.
+
+The web server runs as the ordinary operator. The authenticated loopback review endpoint requires a confirmed same-origin POST. Its inherited Unix socket accepts three decisions for currently held demo alert IDs. General-purpose command execution, manual quarantine and PID selection remain CLI-only. **Keep Quarantined** records a verified stop without sending another signal. **Release** checks that the original leader has left its job-control stop. **Terminate** checks for process exit on the pinned pidfd. The journal records a distinct `unconfirmed` outcome if a requested transition cannot be observed. The supervisor attempts to release outstanding demo holds at the review deadline or orderly session shutdown. The terminal watchdog bounds the same disposable workload if the service stops unexpectedly.
+
+The static fixture has no arbitrary executable or file argument. It reads a harmless file installed by the supervisor and connects to a listener it owns on IPv4 loopback. Other processes may appear in the risk ranking. They are ineligible for this automatic action. Process suspension and the sandbox's namespace isolation remain separate workflows. [Professor demonstration](DEMO_GUIDE.md)
 
 ### Identity and eligibility
 
@@ -32,12 +40,14 @@ Each line is a JSON object. Records are appended under an exclusive lock and syn
 | `schema_version` | Integer, currently `1`. |
 | `request_id` | 16-character lowercase hexadecimal string shared by a request's intent and outcome. |
 | `alert_id` | String, the existing alert ID. |
-| `action` | String, `quarantine`, `release` or `terminate`. |
-| `stage` | String, `intent`, `signal_sent`, `failed` or `rejected`. |
+| `action` | String, `quarantine`, `release`, `terminate` or `keep`. |
+| `stage` | String, `intent`, `signal_sent`, `failed`, `rejected`, `verified` or `unconfirmed`. |
 | `wall_time_unix_ns` | Integer UTC Unix timestamp in nanoseconds. |
 | `actor_uid`, `actor_euid` | Integer real and effective Unix user IDs. |
 | `actor_login_uid` | Optional integer kernel audit login UID when available. |
 | `tgid`, `start_ticks`, `boot_id` | Verified candidate identity as two integers and a UUID string. Omitted if the request did not resolve an identity. A rejected record may carry a stale candidate. |
+| `operator_uid` | Optional academic review operator UID. Zero identifies an automatic or cleanup action by the supervisor. |
+| `observation` | Optional verified academic outcome. Values are `leader_stopped`, `resumed` and `exited`. |
 | `signal` | Integer Linux signal number requested by the action. |
 | `errno` | Integer, zero for intent and signal acceptance, positive for failure or rejection. |
 | `prior_custody` | Integer state before the request. Values 0–6 are `unmanaged`, `stop_pending`, `stop_requested`, `release_pending`, `released`, `terminate_pending` and `terminate_requested`. A failed request preserves this state. |

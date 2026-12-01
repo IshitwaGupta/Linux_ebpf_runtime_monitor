@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <json-c/json.h>
 #include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,25 +24,28 @@
 #define ALERT_FILE_LIMIT (16u * 1024u * 1024u)
 #define AUDIT_SCHEMA 1
 
-enum action { STATUS, QUARANTINE, RELEASE, TERMINATE };
+enum action { STATUS, QUARANTINE, RELEASE, TERMINATE, KEEP };
 enum custody {
     UNMANAGED, STOP_PENDING, STOP_REQUESTED, RELEASE_PENDING, RELEASED,
     TERMINATE_PENDING, TERMINATE_REQUESTED,
 };
-enum audit_stage { INTENT, FAILED, SIGNAL_SENT, REJECTED };
+enum audit_stage { INTENT, FAILED, SIGNAL_SENT, REJECTED, VERIFIED, UNCONFIRMED };
 
-static const char *const actions[] = {"status", "quarantine", "release", "terminate"};
+static const char *const actions[] = {"status", "quarantine", "release", "terminate", "keep"};
 static const char *const custody_names[] = {
     "unmanaged", "stop_pending", "stop_requested", "release_pending", "released",
     "terminate_pending", "terminate_requested",
 };
-static const char *const stages[] = {"intent", "failed", "signal_sent", "rejected"};
+static const char *const stages[] = {"intent", "failed", "signal_sent", "rejected", "verified", "unconfirmed"};
 static const int action_signals[] = {0, SIGSTOP, SIGCONT, SIGKILL};
 
 struct target {
     struct mon_process_identity identity;
     const char *alert_id;
     enum custody custody;
+    bool verify;
+    bool signal_accepted;
+    uint32_t operator_uid;
 };
 
 static struct json_object *member(struct json_object *object, const char *key, enum json_type type)
@@ -167,8 +171,8 @@ static bool same_identity(const struct mon_process_identity *a, const struct mon
 static int replay_transition(struct target *target, const char *action, const char *stage,
                              struct json_object *record)
 {
-    static const enum custody pending[] = {UNMANAGED, STOP_PENDING, RELEASE_PENDING, TERMINATE_PENDING};
-    static const enum custody sent[] = {UNMANAGED, STOP_REQUESTED, RELEASED, TERMINATE_REQUESTED};
+    static const enum custody pending[] = {UNMANAGED, STOP_PENDING, RELEASE_PENDING, TERMINATE_PENDING, STOP_REQUESTED};
+    static const enum custody sent[] = {UNMANAGED, STOP_REQUESTED, RELEASED, TERMINATE_REQUESTED, STOP_REQUESTED};
     size_t index = 1;
     while (index < sizeof(actions) / sizeof(actions[0]) && strcmp(action, actions[index]))
         ++index;
@@ -176,7 +180,9 @@ static int replay_transition(struct target *target, const char *action, const ch
         return -EBADMSG;
     if (!strcmp(stage, stages[INTENT])) {
         target->custody = pending[index];
-    } else if (!strcmp(stage, stages[SIGNAL_SENT])) {
+    } else if (!strcmp(stage, stages[UNCONFIRMED])) {
+        target->custody = pending[index];
+    } else if (!strcmp(stage, stages[SIGNAL_SENT]) || !strcmp(stage, stages[VERIFIED])) {
         target->custody = sent[index];
     } else if (!strcmp(stage, stages[FAILED])) {
         uint64_t prior;
@@ -258,6 +264,13 @@ static int audit(struct mon_jsonl *journal, const struct target *target, enum ac
         result = mon_json_add_uint(record, "actor_uid", getuid());
     if (!result)
         result = mon_json_add_uint(record, "actor_euid", geteuid());
+    if (!result && target->verify)
+        result = mon_json_add_uint(record, "operator_uid", target->operator_uid);
+    if (!result && stage == VERIFIED) {
+        const char *observed = action == RELEASE ? "resumed" :
+                               action == TERMINATE ? "exited" : "leader_stopped";
+        result = mon_json_add_text(record, "observation", observed, strlen(observed));
+    }
     FILE *login = fopen("/proc/self/loginuid", "re");
     if (login) {
         uint32_t login_uid;
@@ -296,7 +309,28 @@ static int eligible(const struct mon_process_handle *handle, const struct target
     return state == 'T' ? 0 : -EAGAIN;
 }
 
-static int send_action(struct mon_jsonl *journal, const struct target *target, enum action action,
+static int verify_outcome(const struct mon_process_handle *handle,
+                          const struct target *target, enum action action)
+{
+    if (action == TERMINATE) {
+        struct pollfd exit = {.fd = handle->pidfd, .events = POLLIN};
+        int ready = poll(&exit, 1, 1000);
+        return ready > 0 && (exit.revents & POLLIN) ? 0 : -ETIMEDOUT;
+    }
+    for (int i = 0; i < 50; ++i) {
+        char state;
+        int result = mon_process_verify(handle, target->identity.start_ticks, false, &state);
+        if (result)
+            return result;
+        if (action == RELEASE ? state != 'T' && state != 't' : state == 'T')
+            return 0;
+        const struct timespec pause = {.tv_nsec = 20000000};
+        nanosleep(&pause, NULL);
+    }
+    return -ETIMEDOUT;
+}
+
+static int send_action(struct mon_jsonl *journal, struct target *target, enum action action,
                        const struct mon_process_handle *handle, int result)
 {
     uint64_t request;
@@ -317,17 +351,24 @@ static int send_action(struct mon_jsonl *journal, const struct target *target, e
     result = mon_process_check_target(target->identity.pid);
     if (!result)
         result = eligible(handle, target, action);
-    if (!result)
+    if (!result && action != KEEP)
         result = mon_process_signal(handle, action_signals[action]);
-    int logged = audit(journal, target, action, result ? FAILED : SIGNAL_SENT, request, result);
+    target->signal_accepted = !result && action != KEEP;
+    enum audit_stage stage = result ? FAILED : SIGNAL_SENT;
+    if (!result && (target->verify || action == KEEP)) {
+        result = verify_outcome(handle, target, action);
+        stage = result ? UNCONFIRMED : VERIFIED;
+    }
+    int logged = audit(journal, target, action, stage, request, result);
     if (logged) {
         fprintf(stderr, "Containment outcome could not be persisted (signal accepted: %s): %s\n",
-                result ? "no" : "yes", strerror(-logged));
+                target->signal_accepted ? "yes" : "no", strerror(-logged));
         return logged;
     }
     if (!result)
-        printf("%s: signal accepted for alert %s (TGID %jd)\n",
-               actions[action], target->alert_id, (intmax_t)target->identity.pid);
+        printf("%s: %s for alert %s (TGID %jd)\n", actions[action],
+               stage == VERIFIED ? "outcome verified" : "signal accepted", target->alert_id,
+               (intmax_t)target->identity.pid);
     return result;
 }
 
@@ -366,7 +407,7 @@ static int run_action(const char *path, struct target *target, enum action actio
             result = -EALREADY;
         if (action == RELEASE && target->custody != STOP_PENDING && target->custody != STOP_REQUESTED)
             result = -EPERM;
-        if (action == TERMINATE && target->custody != STOP_REQUESTED)
+        if ((action == TERMINATE || action == KEEP) && target->custody != STOP_REQUESTED)
             result = -EPERM;
         if (!result)
             result = mon_process_check_target(target->identity.pid);
@@ -405,12 +446,13 @@ int mon_containment_command(int argc, char **argv)
             if (!strcmp(argv[0], actions[i]))
                 action = (enum action)i;
     }
-    if (argc != (action == STATUS ? 5 : 6) ||
+    const bool verify = argc == 7 && action != STATUS && !strcmp(argv[6], "--verify");
+    if (argc != (action == STATUS ? 5 : verify ? 7 : 6) ||
         strcmp(argv[0], actions[action]) || strcmp(argv[1], "--log-dir") || !argv[2][0] ||
         strcmp(argv[3], "--alert") || !valid_alert_id(argv[4]) ||
         (action != STATUS && strcmp(argv[5], "--approve"))) {
         fputs("Usage: monitor containment ACTION --log-dir DIR --alert ID [--approve]\n"
-              "Actions: status, quarantine, release, terminate. Mutating actions require --approve.\n", stderr);
+              "Actions: status, quarantine, release, terminate, keep. Mutating actions require --approve.\n", stderr);
         return 2;
     }
     char boot_id[MON_BOOT_ID_BYTES];
@@ -424,7 +466,16 @@ int mon_containment_command(int argc, char **argv)
                 strerror(-result));
         return 1;
     }
-    struct target target = {.alert_id = argv[4]};
+    struct target target = {.alert_id = argv[4], .verify = verify};
+    const char *operator_uid = verify ? getenv("MONITOR_CONTAINMENT_OPERATOR_UID") : NULL;
+    if (operator_uid) {
+        char *end;
+        errno = 0;
+        unsigned long value = strtoul(operator_uid, &end, 10);
+        if (errno || !*operator_uid || *end || value >= UINT32_MAX)
+            return 2;
+        target.operator_uid = (uint32_t)value;
+    }
     /* The on-disk format uses C numeric syntax. A concrete locale also
      * avoids per-record libc locale allocations in json-c 0.18. */
     locale_t numeric = newlocale(LC_ALL_MASK, "C", (locale_t)0);
@@ -443,5 +494,7 @@ int mon_containment_command(int argc, char **argv)
     freelocale(numeric);
     if (result)
         fprintf(stderr, "%s alert %s: %s\n", actions[action], target.alert_id, strerror(-result));
+    if (result && verify && target.signal_accepted)
+        return 3;
     return result ? 1 : 0;
 }

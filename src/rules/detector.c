@@ -97,6 +97,8 @@ struct process_window {
     struct rule_emission emitted[HIT_CAPACITY];
     mon_u64 last_seen;
     struct correlation_emission correlations[MON_EVENT_TYPE_MAX];
+    struct mon_risk_assessment *correlated_score;
+    mon_u64 correlation_expires;
 };
 
 struct mon_detector {
@@ -173,6 +175,7 @@ struct mon_detector *mon_detector_create(const struct mon_rule_set *rules,
 static void remove_window(struct mon_detector *detector, struct process_window *window)
 {
     HASH_DEL(detector->windows, window);
+    free(window->correlated_score);
     free(window);
 }
 
@@ -397,9 +400,28 @@ bool mon_detector_process_score(const struct mon_detector *detector, struct mon_
         return false;
     *assessment = (struct mon_risk_assessment){0};
     window_score(detector, window, detector->watermark, assessment);
+    if (window->correlated_score && detector->watermark <= window->correlation_expires &&
+        window->correlated_score->total_score > assessment->total_score) {
+        *assessment = *window->correlated_score;
+        return true;
+    }
     snprintf(assessment->summary, sizeof(assessment->summary), "%u points from %zu distinct rules",
              assessment->total_score, assessment->factor_count);
     return assessment->factor_count != 0;
+}
+
+void mon_detector_visit_scores(const struct mon_detector *detector,
+                               mon_process_score_visitor visit, void *context)
+{
+    const struct process_window *window;
+    if (!detector)
+        return;
+    for (window = detector->windows; window; window = window->hh.next) {
+        struct mon_process_id id = {window->key.tgid, window->key.start_ns};
+        struct mon_risk_assessment score;
+        if (mon_detector_process_score(detector, id, &score))
+            visit(context, id, &score);
+    }
 }
 
 void mon_detector_get_stats(const struct mon_detector *detector, struct mon_detector_stats *stats)
@@ -603,6 +625,35 @@ static void build_correlation(const struct mon_detector *detector, const struct 
         mon_severity_for_score(&detector->config, alert->risk_score);
 }
 
+static mon_u64 expires_at(mon_u64 start, mon_u64 duration)
+{
+    return start > UINT64_MAX - duration ? UINT64_MAX : start + duration;
+}
+
+static void retain_correlation(const struct mon_detector *detector, struct process_window *window,
+                               const struct sequence *seq, const struct mon_risk_assessment *assessment)
+{
+    if (window->correlated_score && window->correlation_expires >= detector->watermark &&
+        window->correlated_score->total_score > assessment->total_score)
+        return;
+    if (!window->correlated_score)
+        window->correlated_score = malloc(sizeof(*window->correlated_score));
+    if (!window->correlated_score)
+        return;
+    size_t last = seq->pattern->step_count - 1;
+    mon_u64 span = rule_window(detector, seq->rules[last]);
+    if (seq->pattern->window_ns && seq->pattern->window_ns < span)
+        span = seq->pattern->window_ns;
+    mon_u64 expires = expires_at(seq->hits[0]->timestamp, span);
+    for (size_t step = 0; step < last; ++step) {
+        mon_u64 expiry = expires_at(seq->hits[step]->timestamp, rule_window(detector, seq->rules[step]));
+        if (expiry < expires)
+            expires = expiry;
+    }
+    *window->correlated_score = *assessment;
+    window->correlation_expires = expires;
+}
+
 static bool cooled_down(mon_u64 previous, mon_u64 now, mon_u64 duration)
 {
     return now >= previous && now - previous >= duration;
@@ -697,6 +748,7 @@ int mon_detector_evaluate(struct mon_detector *detector, const struct mon_enrich
                 ++detector->stats.alerts_suppressed;
             } else if (emit(detector, alerts, alert_capacity, &count, &alert)) {
                 window->hits[terminal - window->hits].correlated = true;
+                retain_correlation(detector, window, &seq, &alert.assessment);
                 *entry = (struct correlation_emission){detector->watermark, alert.severity, true};
                 if (alert.correlation == MON_CORR_ANCESTRY_CHAIN)
                     ++detector->stats.ancestry_correlations;

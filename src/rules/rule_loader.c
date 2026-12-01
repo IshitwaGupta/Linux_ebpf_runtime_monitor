@@ -215,7 +215,7 @@ static int parse_conditions(yaml_document_t *doc, yaml_node_t *node, struct mon_
 {
     if (!node || node->type != YAML_MAPPING_NODE)
         return -1;
-    static const char *const keys[] = {"path_prefix", "path_exact", "comm", "destination_port", "destination_address",
+    static const char *const keys[] = {"path_prefix", "path_exact", "image_exact", "comm", "destination_port", "destination_address",
         "operation", "parent_comm", "parent_path_prefix", "target_uid", "connection_attempts"};
     if (mapping_keys_valid(doc, node, keys, sizeof(keys) / sizeof(keys[0]))) return -1;
     for (yaml_node_pair_t *pair = node->data.mapping.pairs.start;
@@ -234,6 +234,13 @@ static int parse_conditions(yaml_document_t *doc, yaml_node_t *node, struct mon_
                 if (c->exact_paths[i][0] != '/')
                     return -1;
             c->present_mask |= MON_RULE_COND_PATH_EXACT;
+        } else if (!strcmp(key, "image_exact")) {
+            if (append_text(doc, value, &c->exact_images[0][0], &c->exact_image_count, MON_MAX_PATH_LEN))
+                return -1;
+            for (size_t i = 0; i < c->exact_image_count; ++i)
+                if (c->exact_images[i][0] != '/')
+                    return -1;
+            c->present_mask |= MON_RULE_COND_IMAGE_EXACT;
         } else if (!strcmp(key, "comm")) {
             if (append_text(doc, value, &c->comms[0][0], &c->comm_count, MON_TASK_COMM_LEN)) return -1;
             c->present_mask |= MON_RULE_COND_COMM;
@@ -700,6 +707,14 @@ bool mon_rule_matches_event(const struct mon_rule *rule, const struct mon_enrich
                 if (!strcmp(path, c->exact_paths[i]))
                     matched = true;
         }
+    }
+    if (matched && (c->present_mask & MON_RULE_COND_IMAGE_EXACT)) {
+        const struct mon_process_snapshot *process = &event->process.subject;
+        matched = false;
+        if (process->image_valid && !process->image_truncated && process->status != MON_PROCESS_STALE)
+            for (size_t i = 0; i < c->exact_image_count; ++i)
+                if (!strcmp(process->image, c->exact_images[i]))
+                    matched = true;
     }
     if (matched && (c->present_mask & MON_RULE_COND_COMM))
         matched = (h->flags & MON_FLAG_COMM_VALID) && comm_in(h->comm, (char (*)[MON_TASK_COMM_LEN])c->comms, c->comm_count);

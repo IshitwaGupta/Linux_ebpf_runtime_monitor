@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Read-only, localhost-only, stdlib-only dashboard for the eBPF monitor JSONL logs."""
-import argparse, base64, collections, hmac, ipaddress, json, os, sys, threading, time
+"""Localhost dashboard for the eBPF monitor and optional academic review channel."""
+import argparse, base64, collections, fcntl, hmac, ipaddress, json, os, re, select, socket, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -10,7 +10,8 @@ LOCK = threading.Lock()
 SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
 CUSTODY = ("unmanaged", "stop_pending", "stop_requested", "release_pending", "released",
            "terminate_pending", "terminate_requested")
-CONTAINMENT_TRANSITIONS = {"quarantine": (1, 2), "release": (3, 4), "terminate": (5, 6)}
+CONTAINMENT_TRANSITIONS = {"quarantine": (1, 2), "release": (3, 4), "terminate": (5, 6), "keep": (2, 2)}
+REVIEW_ID = re.compile(r"[0-9a-f]{16}:[1-9][0-9]{0,19}\Z")
 
 
 class Tail:
@@ -91,6 +92,7 @@ class Data:
     def __init__(s, ev, al, sandbox=None, quarantine=None):
         s.ev, s.al, s.sandbox, s.quarantine = ev, al, sandbox, quarantine
         s.session = None
+        s.review = None
 
     def refresh(s):
         s.ev.poll(); s.al.poll()
@@ -129,7 +131,7 @@ class Data:
             prior = record.get("prior_custody")
             if (record.get("schema_version") != 1 or not isinstance(alert_id, str) or not alert_id
                     or not isinstance(action, str) or action not in CONTAINMENT_TRANSITIONS
-                    or stage not in ("rejected", "intent", "signal_sent", "failed")
+                    or stage not in ("rejected", "intent", "signal_sent", "failed", "verified", "unconfirmed")
                     or stage != "rejected" and identity is None
                     or stage == "failed" and (type(prior) is not int or not 0 <= prior < len(CUSTODY))):
                 invalid += 1
@@ -139,7 +141,7 @@ class Data:
                     invalid += 1
                     continue
                 pending, sent = CONTAINMENT_TRANSITIONS[action]
-                state = {"intent": pending, "signal_sent": sent, "failed": prior}[stage]
+                state = {"intent": pending, "signal_sent": sent, "verified": sent, "unconfirmed": pending, "failed": prior}[stage]
                 states[identity] = CUSTODY[state]
             # Iteration order from newest action, even when it belongs to an older case.
             history = histories.pop(alert_id, [])
@@ -173,7 +175,7 @@ class Data:
                 latest.setdefault(action, record)
                 if action != "quarantine" or stage == "rejected" or quarantine is not None:
                     continue
-                if stage == "signal_sent" or stage == "intent" and not quarantine_finished:
+                if stage in ("signal_sent", "verified", "unconfirmed") or stage == "intent" and not quarantine_finished:
                     quarantine = record
                 quarantine_finished = True
             row = {"alert_id": alert_id, "pid": candidate[0] if candidate else g(process, "tgid"),
@@ -192,6 +194,44 @@ class Data:
             rows.append(row)
         return {"rows": rows, "total": len(histories), "error": s.quarantine.err, "invalid": invalid,
                 "truncated": s.quarantine.total > len(s.quarantine.recs)}
+
+    def threats(s, a):
+        snapshot = s.session.risk() if s.session else None
+        run = g(snapshot, "run_id") or g(s.session.policy if s.session else None, "run_id")
+        review = s.review.request({"action": "pending"}) if s.review else {}
+        pending = review.get("pending", [])
+        cases = s.containment({})["rows"]
+        current = [row for row in s.al.recs if row.get("run_id") == run]
+        generations = collections.defaultdict(list)
+        for alert in current:
+            process = alert.get("process") or {}
+            generations[(process.get("tgid"), process.get("start_ns"))].append(alert)
+        watched = {pending_case["alert"]["alert_id"]: pending_case for pending_case in pending}
+        custody = {case["alert_id"]: case for case in reversed(cases)}
+        rows = []
+        evidence_keys = set()
+        for row in g(snapshot, "processes") or []:
+            key = (row["tgid"], row["start_ns"])
+            alerts = generations[key]
+            factors = row["score_factors"]
+            evidence_ids = {factor["event_id"] for factor in factors}
+            patterns = []
+            for alert in alerts:
+                if alert.get("correlation") and any(ref["event_id"] in evidence_ids for ref in alert["evidence"]):
+                    patterns.append(alert.get("correlation_pattern") or alert["correlation"])
+                    evidence_ids.update(ref["event_id"] for ref in alert["evidence"])
+            evidence_keys.update(evidence_ids)
+            case = next((watched[alert["alert_id"]] for alert in reversed(alerts)
+                         if alert["alert_id"] in watched), None)
+            recorded = next((custody[alert["alert_id"]] for alert in reversed(alerts)
+                             if alert["alert_id"] in custody), None)
+            scope = "leader_stopped" if case else g(recorded, "recorded_state")
+            rows.append(dict(row, containment=scope, patterns=list(dict.fromkeys(patterns)),
+                             evidence_ids=sorted(evidence_ids)))
+        events = {record["event_id"]: s.ev_row(record) for record in s.ev.recs
+                  if record.get("run_id") == run and record.get("event_id") in evidence_keys}
+        return {"live": snapshot is not None, "rows": rows, "events": events,
+                "pending": pending, "review_enabled": s.review is not None, "review_error": review.get("error")}
 
     def wall_ms(s, run, mono):
         o = s.off.get(run)
@@ -340,10 +380,11 @@ class Data:
 class Session:
     """Read session metadata and sample only the monitor's pinned procfs record."""
 
-    def __init__(self, pid, scope, hooks, policy_fd, metrics_fd):
+    def __init__(self, pid, scope, hooks, policy_fd, metrics_fd, risk_fd=None):
         self.pid, self.scope, self.hooks, self.metrics_fd = pid, scope, hooks, metrics_fd
         self.policy = None
         self.previous = None
+        self.risk_fd, self.risk_sample = risk_fd, None
         if policy_fd is not None:
             try:
                 raw = os.pread(policy_fd, (2 << 20) + 1, 0)
@@ -353,6 +394,26 @@ class Session:
                         self.policy = policy
             except (OSError, ValueError):
                 pass
+
+    def risk(self):
+        if self.risk_fd is None:
+            return None
+        try:
+            fcntl.lockf(self.risk_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                raw = os.pread(self.risk_fd, 1 << 20, 0)
+            finally:
+                fcntl.lockf(self.risk_fd, fcntl.LOCK_UN)
+            sample = json.loads(raw)
+            if (sample.get("schema_version") == 1 and type(sample.get("sample_ns")) is int
+                    and isinstance(sample.get("processes"), list)
+                    and sample.get("run_id") == g(self.policy, "run_id")):
+                self.risk_sample = sample
+        except (OSError, ValueError, AttributeError):
+            pass
+        if self.risk_sample and time.monotonic_ns() - self.risk_sample["sample_ns"] <= 2_500_000_000:
+            return self.risk_sample
+        return None
 
     def health(self):
         result = {"mode": "managed", "pid": self.pid, "scope": self.scope, "hooks": self.hooks,
@@ -389,12 +450,31 @@ class Session:
         return result
 
 
+class ReviewChannel:
+    def __init__(self, fd):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET, 0, fileno=fd)
+        self.socket.setblocking(False)
+        self.lock = threading.Lock()
+
+    def request(self, message):
+        with self.lock:
+            try:
+                fd = self.socket.fileno()
+                os.write(fd, json.dumps(message).encode())
+                if not select.select([fd], [], [], 5)[0]:
+                    raise TimeoutError
+                return json.loads(os.read(fd, 131072))
+            except (OSError, ValueError):
+                self.socket.close()
+                return {"error": "Administrator review channel unavailable"}
+
+
 def make_handler(data, allowed_hosts, token=None):
     static = {"/": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
               "/app.js": ("app.js", "application/javascript; charset=utf-8")}
     api = {"/api/summary": data.summary, "/api/events": data.events, "/api/alerts": data.alerts,
            "/api/processes": data.processes, "/api/network": data.network, "/api/sandbox": data.sandbox_sessions,
-           "/api/quarantine": data.containment,
+           "/api/quarantine": data.containment, "/api/threats": data.threats,
            "/api/health": lambda a: data.session.health() if data.session else {"mode": "logs", "status": "unverified"},
            "/api/rules": lambda a: {"policy": data.session.policy if data.session else None}}
     authorization = b"Basic " + base64.b64encode(f"monitor:{token}".encode()) if token else None
@@ -411,9 +491,10 @@ def make_handler(data, allowed_hosts, token=None):
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self):
-            if self.headers.get("Host", "") not in allowed_hosts:  # blocks DNS-rebinding
-                return self.send(403, b"forbidden host", "text/plain")
+        def authorize(self):
+            if self.headers.get("Host", "") not in allowed_hosts:
+                self.send(403, b"forbidden host", "text/plain")
+                return False
             if authorization is not None and not hmac.compare_digest(
                     self.headers.get("Authorization", "").encode("latin-1"), authorization):
                 self.send_response(401)
@@ -421,6 +502,11 @@ def make_handler(data, allowed_hosts, token=None):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.authorize():
                 return
             u = urlparse(self.path)
             if u.path in static:
@@ -439,7 +525,31 @@ def make_handler(data, allowed_hosts, token=None):
                 return self.send(200, body, "application/json")
             self.send(404, b"not found", "text/plain")
 
-        do_POST = do_PUT = do_DELETE = do_PATCH = lambda self: self.send(405, b"read-only", "text/plain")
+        def do_POST(self):
+            if self.path != "/api/review" or data.review is None or authorization is None:
+                return self.send(405, b"read-only", "text/plain")
+            if not self.authorize():
+                return
+            if (self.headers.get("Origin") != "http://" + self.headers["Host"]
+                    or self.headers.get("X-Monitor-Review") != "confirm"):
+                return self.send(403, b"review confirmation required", "text/plain")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if (not 0 < length <= 512 or self.headers.get("Content-Type") != "application/json"
+                        or self.headers.get("Transfer-Encoding")):
+                    raise ValueError
+                self.connection.settimeout(3)
+                request = json.loads(self.rfile.read(length))
+                if (not isinstance(request, dict) or set(request) != {"alert_id", "action"}
+                        or request["action"] not in ("keep", "release", "terminate")
+                        or not isinstance(request["alert_id"], str) or not REVIEW_ID.fullmatch(request["alert_id"])):
+                    raise ValueError
+            except (OSError, ValueError):
+                return self.send(400, b'{"error":"Invalid review request"}', "application/json")
+            outcome = data.review.request(request)
+            return self.send(409 if "error" in outcome else 200, json.dumps(outcome).encode(), "application/json")
+
+        do_PUT = do_DELETE = do_PATCH = lambda self: self.send(405, b"read-only", "text/plain")
 
     return H
 
@@ -458,6 +568,8 @@ def main():
     p.add_argument("--quarantine", help="Containment journal path (defaults beside the event log)")
     p.add_argument("--quarantine-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument("--policy-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--risk-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--review-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument("--metrics-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument("--monitor-pid", type=int, help=argparse.SUPPRESS)
     p.add_argument("--scope", choices=("all", "process"), help=argparse.SUPPRESS)
@@ -466,10 +578,10 @@ def main():
     if a.host not in ("127.0.0.1", "localhost"):
         sys.exit("refusing to bind to non-loopback address")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        print("warning: running as root is not required; consider an unprivileged user", file=sys.stderr)
+        sys.exit("dashboard server must run as an ordinary user")
     token = os.environ.pop("MONITOR_DASHBOARD_TOKEN", None)
     if any(fd is not None for fd in (a.events_fd, a.alerts_fd, a.sandbox_fd, a.quarantine_fd,
-                                     a.policy_fd, a.metrics_fd, a.monitor_pid)):
+                                     a.policy_fd, a.metrics_fd, a.risk_fd, a.review_fd, a.monitor_pid)):
         if a.events_fd is None or a.alerts_fd is None or not token or os.geteuid() == 0:
             p.error("managed dashboard needs two log descriptors, a password and an ordinary user")
         os.fstat(a.events_fd)
@@ -484,7 +596,9 @@ def main():
                 Tail(sandbox_log, min(a.max_records, 2000), a.sandbox_fd),
                 Tail(quarantine_log, a.max_records, a.quarantine_fd))
     if a.monitor_pid is not None and a.scope is not None and a.hooks is not None:
-        data.session = Session(a.monitor_pid, a.scope, a.hooks, a.policy_fd, a.metrics_fd)
+        data.session = Session(a.monitor_pid, a.scope, a.hooks, a.policy_fd, a.metrics_fd, a.risk_fd)
+    if a.review_fd is not None:
+        data.review = ReviewChannel(a.review_fd)
     hosts = {f"127.0.0.1:{a.port}", f"localhost:{a.port}"}
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts, token))
     print(f"Dashboard: http://127.0.0.1:{a.port}\n events: {a.events}\n alerts: {a.alerts}\nCtrl+C to stop")

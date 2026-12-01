@@ -1,8 +1,8 @@
 # eBPF Runtime Security Monitor
 
-A native Linux academic prototype for observing process, file, network, and credential activity. Restricted-C eBPF programs publish bounded records through one BPF ring buffer. A strict C11 daemon uses libbpf CO-RE, validates and enriches records, and tracks process generations and parent relationships with uthash. YAML rules score related activity and produce explainable LOW through CRITICAL alerts. The Bash CLI, persistent JSONL logs, and a read-only loopback dashboard expose the results.
+A native Linux academic prototype for observing process, file, network, and credential activity. Restricted-C eBPF programs publish bounded records through one BPF ring buffer. A strict C11 daemon uses libbpf CO-RE, validates and enriches records, and tracks process generations and parent relationships with uthash. YAML rules score related activity and produce explainable LOW through CRITICAL alerts. The Bash CLI, persistent JSONL logs, and an authenticated loopback dashboard expose the results.
 
-On the verified Ubuntu host, all 13 hooks attached and produced seven event types. A controlled exec → file open → loopback connect sequence produced a CRITICAL alert with score 85. Native verification also covered administrator-approved quarantine and release, destination restriction and restoration, all three bundled sandbox profiles, all eight dashboard tabs, event log rollover, and graceful startup and shutdown. Default and Release builds each passed 31 automated tests. [Test results](docs/TEST_RESULTS.md)
+On the verified Ubuntu host, all 13 hooks attached and produced seven event types. A controlled exec → file open → loopback connect sequence produced a CRITICAL alert with score 85. Native verification also covered administrator-approved quarantine and release, destination restriction and restoration, all three bundled sandbox profiles, the dashboard views at that baseline, event log rollover, and graceful startup and shutdown. Default and Release builds each passed 31 automated tests. [Test results](docs/TEST_RESULTS.md)
 
 ## Build and run
 

@@ -46,7 +46,7 @@ sudo bin/monitor start --background --dashboard --log-dir "$PWD/logs/live"
 sudo cat "$PWD/logs/live/dashboard-token"
 ```
 
-Open `http://127.0.0.1:8765` and sign in as `monitor` with the printed password. Both programs must be ready before managed startup succeeds. The browser refreshes every five seconds by default. The dashboard runs as the user who invoked sudo, with read-only descriptors for the private event and alert logs and the containment and sandbox journals. [Full demonstration](DEMO_GUIDE.md)
+Open `http://127.0.0.1:8765` and sign in as `monitor` with the printed password. Both programs must be ready before managed startup succeeds. The opt-in `--academic-demo` flag is for the bundled disposable workload and enables authenticated, case-scoped administrator review. The browser refreshes every second by default. The dashboard runs as the user who invoked sudo, with read-only descriptors for the private event and alert logs and the containment and sandbox journals. [Full demonstration](DEMO_GUIDE.md)
 
 ```bash
 sudo bin/monitor status --log-dir "$PWD/logs/live"

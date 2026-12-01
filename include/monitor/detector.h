@@ -131,6 +131,11 @@ bool mon_detector_process_score(const struct mon_detector *detector,
                                 struct mon_process_id id,
                                 struct mon_risk_assessment *assessment);
 
+typedef void (*mon_process_score_visitor)(void *context, struct mon_process_id id,
+                                          const struct mon_risk_assessment *assessment);
+void mon_detector_visit_scores(const struct mon_detector *detector,
+                               mon_process_score_visitor visit, void *context);
+
 void mon_detector_get_stats(const struct mon_detector *detector,
                             struct mon_detector_stats *stats);
 
