@@ -32,6 +32,7 @@ struct mon_process_snapshot {
     struct mon_process_id parent;
     mon_u32 parent_tgid;
     bool parent_observed;
+    bool parent_from_fork; /* A fork record proved the retained parent generation. */
     enum mon_process_status status;
     enum mon_process_lifecycle lifecycle;
     char comm[MON_TASK_COMM_LEN]; /* Latest observed task comm at snapshot time. */

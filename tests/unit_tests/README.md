@@ -10,19 +10,13 @@ The telemetry regression cases exercise contradictory process identities, inappr
 
 ### Loader failure fixtures
 
-The standalone loader test opens the real linked ELF and replaces libbpf load, configuration updates, attach and link destruction at link time. It covers required-only retry, a failed retry, immediate permission and process-only failures, configuration failure, optional attachment skips, and reverse-order rollback. Run it separately from CTest until the integration owner registers it. It requires a linker that supports `--wrap`.
+The `loader_failures` CTest opens the real linked ELF and replaces libbpf load, configuration updates, attach and link destruction at link time. It covers required-only retry, a failed retry, immediate permission and process-only failures, configuration failure, optional attachment skips, and reverse-order rollback. It requires a linker that supports `--wrap`.
 
 ```bash
 build_dir=build/telemetry-review
 cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=
 cmake --build "$build_dir" --parallel 4
-ctest --test-dir "$build_dir" --output-on-failure
-cc -std=c11 -O0 -Wall -Wextra -Werror -pedantic-errors -Iinclude -Isrc \
-  $(pkg-config --cflags libbpf) tests/unit_tests/test_loader_failures.c \
-  "$build_dir/libmonitor_userspace.a" \
-  -Wl,--wrap=bpf_object__load,--wrap=bpf_map__update_elem,--wrap=bpf_program__attach,--wrap=bpf_link__destroy \
-  $(pkg-config --libs libbpf) -o "$build_dir/test_loader_failures"
-"$build_dir/test_loader_failures" "$build_dir/bpf/monitor.bpf.o"
+ctest --test-dir "$build_dir" -R '^loader_failures$' --output-on-failure
 ```
 
-For Release, use a separate build directory, `-DCMAKE_BUILD_TYPE=Release` and compile the loader fixture with `-O3 -DNDEBUG` in place of `-O0`. The injected error messages are expected. No BPF programs load or attach in this test. Run Memcheck with `valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=99` followed by each test command and its arguments.
+For Release, use a separate build directory and `-DCMAKE_BUILD_TYPE=Release`. The injected error messages are expected. The fixture mocks BPF load and attachment. For Memcheck, run `valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=99 "$build_dir/test_loader_failures" "$build_dir/bpf/monitor.bpf.o"`.

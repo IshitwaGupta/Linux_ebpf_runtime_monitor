@@ -8,6 +8,7 @@
 #include <bpf/libbpf.h>
 
 #include "monitor/event_processor.h"
+#include "monitor/network_activity.h"
 #include "monitor/terminal.h"
 
 int mon_collector_record(void *context, void *data, size_t size)
@@ -27,28 +28,46 @@ int mon_collector_record(void *context, void *data, size_t size)
     bool filtered = collector->pid_filter && event.header.pid != collector->pid_filter;
     bool print_context = !filtered && collector->process_output;
     struct mon_enriched_event snapshot;
-    if (print_context && !collector->processor) {
+    bool retain_snapshot = print_context || collector->on_event ||
+                           (collector->network_activity && event.header.event_type == MON_EVENT_NET_CONNECT);
+    if (retain_snapshot && !collector->processor) {
         ++collector->processing_errors;
         return -EINVAL;
     }
 
     /* The TGID display filter must not hide parents or children from tracking. */
     if (collector->processor &&
-        !mon_event_processor_record(collector->processor, &event, print_context ? &snapshot : NULL)) {
+        !mon_event_processor_record(collector->processor, &event,
+                                    retain_snapshot ? &snapshot : NULL)) {
         ++collector->processing_errors;
         return -EOVERFLOW;
+    }
+    if (collector->network_activity && event.header.event_type == MON_EVENT_NET_CONNECT) {
+        int status = mon_network_activity_record(collector->network_activity, collector->network_run_id, &snapshot);
+        if (status) {
+            ++collector->processing_errors;
+            return status;
+        }
+    }
+    if (collector->on_event) {
+        int result = collector->on_event(collector->event_context, &snapshot);
+        if (result) {
+            ++collector->output_errors;
+            return result;
+        }
     }
     if (filtered) {
         ++collector->filtered;
         return 0;
     }
-    if (mon_print_event(collector->output, &event) < 0 ||
+    if ((collector->output && mon_print_event(collector->output, &event) < 0) ||
         (print_context && mon_print_process_context(collector->process_output, &snapshot) < 0)) {
         ++collector->output_errors;
         return -EIO;
     }
 
-    ++collector->emitted;
+    if (collector->output || print_context)
+        ++collector->emitted;
     return 0;
 }
 

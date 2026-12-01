@@ -41,6 +41,9 @@ enum mon_rule_condition_flag {
     MON_RULE_COND_PARENT_COMM        = 1u << 5,
     MON_RULE_COND_PARENT_PATH_PREFIX = 1u << 6,
     MON_RULE_COND_TARGET_UID         = 1u << 7,
+    MON_RULE_COND_NET_RATE           = 1u << 8,
+    MON_RULE_COND_PATH_EXACT         = 1u << 9,
+    MON_RULE_COND_IMAGE_EXACT        = 1u << 10,
 };
 
 /* Network-order IPv4/IPv6 address or CIDR match target. */
@@ -57,6 +60,12 @@ struct mon_rule_conditions {
 
     char path_prefixes[MON_RULE_MAX_VALUES][MON_MAX_PATH_LEN];
     size_t path_prefix_count;
+
+    char exact_paths[MON_RULE_MAX_VALUES][MON_MAX_PATH_LEN];
+    size_t exact_path_count;
+
+    char exact_images[MON_RULE_MAX_VALUES][MON_MAX_PATH_LEN];
+    size_t exact_image_count;
 
     char comms[MON_RULE_MAX_VALUES][MON_TASK_COMM_LEN];
     size_t comm_count;
@@ -78,6 +87,11 @@ struct mon_rule_conditions {
 
     mon_u32 target_uids[MON_RULE_MAX_VALUES];
     size_t target_uid_count;
+
+    /* Per-process connect attempts required in the configured rolling window. */
+    mon_u32 connection_attempt_limit;
+    mon_u64 connection_window_ns;
+    bool connection_exclude_loopback;
 };
 
 struct mon_rule {
@@ -120,7 +134,9 @@ int mon_rule_set_validate(const struct mon_rule_set *set, struct mon_rule_error 
 
 const struct mon_rule *mon_rule_find_by_id(const struct mon_rule_set *set, const char *id);
 
-/* Evaluate a single rule against an enriched event and optional resolved parent snapshot. */
+/* Evaluate all configured stateless clauses (the connection_attempts clause is ignored).
+ * Stateful connection_attempts rules are evaluated by monitor/rule_engine.h, which
+ * owns their bounded time-window state. */
 bool mon_rule_matches_event(const struct mon_rule *rule,
                             const struct mon_enriched_event *event,
                             const struct mon_process_snapshot *parent_snapshot);

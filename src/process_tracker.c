@@ -177,6 +177,7 @@ static void update_parent(struct process_entry *entry, mon_u32 parent, mon_u64 t
         return;
     if (!snapshot->parent_observed || snapshot->parent_tgid != parent) {
         snapshot->parent = (struct mon_process_id){0};
+        snapshot->parent_from_fork = false;
         snapshot->parent_tgid = parent;
         snapshot->parent_observed = true;
         entry->parent_since_ns = time_ns;
@@ -216,6 +217,7 @@ static void snapshot_at(struct mon_process_tracker *tracker, struct process_entr
     }
     if (time_ns < entry->parent_since_ns) {
         result->parent_observed = false;
+        result->parent_from_fork = false;
         result->parent_tgid = 0;
         result->parent = (struct mon_process_id){0};
     }
@@ -316,9 +318,10 @@ void mon_process_tracker_observe(struct mon_process_tracker *tracker,
         struct mon_process_id creator = context->subject.id;
         if (context->subject.status == MON_PROCESS_TRACKED && creator.start_ns < id.start_ns &&
             fork_event->creator_tgid == creator.tgid && fork_event->child_ppid == creator.tgid &&
-            !child->snapshot.parent.tgid &&
+            (!child->snapshot.parent.tgid || same_id(child->snapshot.parent, creator)) &&
             child->snapshot.parent_tgid == creator.tgid) {
             child->snapshot.parent = creator;
+            child->snapshot.parent_from_fork = true;
             if (time_ns < child->parent_since_ns)
                 child->parent_since_ns = time_ns;
         }

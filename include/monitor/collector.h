@@ -9,10 +9,17 @@
 
 struct ring_buffer;
 struct mon_event_processor;
+struct mon_enriched_event;
+struct mon_network_activity_store;
 
 struct mon_collector {
     struct ring_buffer *ring;
     struct mon_event_processor *processor;
+    int (*on_event)(void *context, const struct mon_enriched_event *event);
+    void *event_context;
+    /* Optional bounded network history; records are exposed by network_activity.h. */
+    struct mon_network_activity_store *network_activity;
+    mon_u64 network_run_id;
     FILE *output;
     FILE *process_output;
     const volatile sig_atomic_t *stop_requested;

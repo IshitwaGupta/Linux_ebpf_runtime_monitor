@@ -5,7 +5,7 @@
 
 #include "monitor/collector.h"
 #include "monitor/event_decoder.h"
-#include "terminal.h"
+#include "monitor/terminal.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \

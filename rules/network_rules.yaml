@@ -16,8 +16,49 @@ rules:
     description: Process attempted a connection to localhost
     event_type: NETWORK_CONNECT
     severity: LOW
-    enabled: true
+    enabled: false
     conditions:
       destination_address:
         - 127.0.0.1
     tags: [network, local-connection]
+
+  - id: NETWORK_003
+    name: Restricted network service port
+    description: Process attempted a connection to a port commonly restricted by local policy
+    event_type: NETWORK_CONNECT
+    severity: HIGH
+    enabled: true
+    conditions:
+      destination_port:
+        - 23
+        - 2323
+    tags: [network, restricted-port]
+
+  - id: NETWORK_004
+    name: Excessive connection attempts
+    description: Process generated at least eight non-loopback connect attempts within thirty seconds
+    event_type: NETWORK_CONNECT
+    severity: LOW
+    enabled: true
+    conditions:
+      connection_attempts:
+        count: 8
+        within_seconds: 30
+        exclude_loopback: true
+    tags: [network, rate]
+
+  # Example destination indicator ranges reserved for documentation/testing.
+  # Replace these CIDRs with administrator-approved suspicious destinations.
+  - id: NETWORK_005
+    name: Configured suspicious destination range
+    description: Process attempted a connection to a configured destination indicator network
+    event_type: NETWORK_CONNECT
+    severity: HIGH
+    enabled: false
+    conditions:
+      destination_address:
+        - 192.0.2.0/24
+        - 198.51.100.0/24
+        - 203.0.113.0/24
+        - 2001:db8:42::/48
+    tags: [network, destination-indicator]

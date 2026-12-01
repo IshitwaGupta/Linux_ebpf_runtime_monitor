@@ -9,7 +9,7 @@ rules:
       path_prefix:
         - /tmp/
         - /var/tmp/
-    tags: [process, execution]
+    tags: [process, execution, exec-from-temp]
 
   - id: PROCESS_002
     name: Shell process execution

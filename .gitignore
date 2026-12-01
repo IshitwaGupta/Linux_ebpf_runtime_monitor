@@ -19,6 +19,7 @@ vmlinux.h
 
 # Logs and sensitive files
 logs/
+/dashboard/demo_logs/*.jsonl
 *.log
 .env
 .env.*

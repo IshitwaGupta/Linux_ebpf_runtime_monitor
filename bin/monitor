@@ -1,0 +1,551 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+events_path=${MONITOR_EVENTS_LOG:-$root/logs/events.jsonl}
+alerts_path=${MONITOR_ALERTS_LOG:-$root/logs/alerts.jsonl}
+
+usage() {
+    cat <<'EOF'
+Usage: monitor COMMAND [OPTIONS]
+
+  help             Show this help.
+  start            Run the daemon in the foreground. Ctrl+C stops it.
+  start --background
+                   Start a dedicated transient systemd service.
+  start --dashboard --log-dir PATH [--background] [--dashboard-port PORT] [--academic-demo]
+                   Start live capture and the password-protected loopback dashboard.
+  stop [--log-dir PATH]
+                   Stop this checkout's managed background service.
+  status [--log-dir PATH]
+                   Show managed background status and its actual log paths.
+  events [--follow] [--file PATH]
+                   Read the event JSONL log.
+  alerts [--follow] [--file PATH]
+                   Read the alert JSONL log.
+  network [--pid TGID] [--destination IP] [--port PORT] [--family IPv4|IPv6] [--json] [--file PATH]
+                   View persisted IPv4/IPv6 connect attempts.
+  network restrict add --destination IP [--port PORT --protocol tcp|udp] [--apply]
+                   Plan or explicitly apply one scoped nftables restriction.
+  network restrict list | remove --handle N [--apply] | clear [--apply]
+  containment status --alert ID [--log-dir DIR]
+                   Show the journal state and current process observation.
+  quarantine | release | terminate --alert ID [--log-dir DIR] --approve
+                   Apply one administrator-approved action to an alerted process.
+  sandbox run --demo checks|wall|cpu [--log-dir DIR] --approve
+                   Execute the bundled harmless fixture in the analysis sandbox.
+  sandbox status [--log-dir DIR]
+                   Read the sandbox journal.
+
+Start options: --scope process|all, --object PATH, --pid TGID, --verbose,
+               --process-context, --check-object (offline, foreground only),
+               --log-dir PATH, --demo-root PATH, --rules-dir PATH, --config PATH.
+
+Environment: MONITOR_DAEMON, MONITOR_EVENTS_LOG, MONITOR_ALERTS_LOG.
+Log paths select reader files. Start with --log-dir to enable daemon JSONL.
+Containment uses the daemon log directory (default: this checkout's logs directory).
+The CLI uses existing caller privileges and never elevates them.
+EOF
+}
+
+die() {
+    printf 'monitor: %s\n' "$*" >&2
+    exit 1
+}
+
+usage_error() {
+    printf 'monitor: %s\nRun monitor help for usage.\n' "$*" >&2
+    exit 2
+}
+
+need_value() {
+    if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
+        usage_error "$1 requires a value"
+    fi
+}
+
+manager_identity() {
+    command -v systemctl >/dev/null || die 'background control requires systemctl'
+    command -v sha256sum >/dev/null || die 'background control requires sha256sum'
+    local digest
+    digest=$(printf '%s' "$root" | sha256sum) || die 'cannot identify this checkout'
+    identity="runtime-monitor-${digest%% *}"
+    unit="$identity.service"
+    manager=--user
+    if (( EUID == 0 )); then
+        manager=--system
+    fi
+}
+
+# Control identity is the transient service in the selected manager. MainPID
+# is informational only. systemd owns signaling and PID lifetime handling.
+read_service() {
+    local properties key value id= description= transient= type= load_state=
+    active_state= main_pid= service_log_dir=
+    properties=$(systemctl "$manager" --no-ask-password show \
+        --property=Id,Description,Transient,Type,LoadState,ActiveState,MainPID -- "$unit") ||
+        die "cannot query the $manager systemd manager"
+    while IFS='=' read -r key value; do
+        case $key in
+            Id) id=$value ;;
+            Description) description=$value ;;
+            Transient) transient=$value ;;
+            Type) type=$value ;;
+            LoadState) load_state=$value ;;
+            ActiveState) active_state=$value ;;
+            MainPID) main_pid=$value ;;
+        esac
+    done <<< "$properties"
+    if [[ $load_state == not-found ]]; then
+        return 3
+    fi
+    [[ $load_state == loaded && $id == "$unit" && ${description%%:*} == "$identity" && \
+       $transient == yes && ( $type == exec || $type == notify ) && -n $active_state ]] ||
+        die "refusing to manage an unrecognized service: $unit"
+    if [[ $description == *:* ]]; then
+        local encoded=${description#*:}
+        [[ $encoded =~ ^([0-9a-f]{2})+$ && $encoded == 2f* ]] ||
+            die "invalid log directory metadata for $unit"
+        printf -v service_log_dir '%b' "$(sed 's/../\\x&/g' <<< "$encoded")"
+    fi
+    case $active_state in
+        inactive|failed) return 3 ;;
+        *) return 0 ;;
+    esac
+}
+
+start_daemon() {
+    local background=false check_object=false dashboard=false demo=false scope=false academic=false only_all=true custom_rules=false
+    local pid daemon log_dir= port=8765 port_set=false service_type=exec kill_mode=control-group lock guard
+    local -a args=()
+    while (( $# )); do
+        case $1 in
+            --background) background=true; shift ;;
+            --dashboard) dashboard=true; shift ;;
+            --academic-demo) academic=true; shift ;;
+            --dashboard-port)
+                need_value "$@"
+                [[ $2 =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 >= 1024 && $2 <= 65535 )) ||
+                    usage_error '--dashboard-port must be between 1024 and 65535'
+                port=$2; port_set=true; shift 2 ;;
+            --check-object) check_object=true; args+=("$1"); shift ;;
+            --process-context|--verbose) args+=("$1"); shift ;;
+            --scope)
+                need_value "$@"
+                [[ $2 == process || $2 == all ]] || usage_error '--scope must be process or all'
+                [[ $2 == all ]] || only_all=false
+                scope=true; args+=("$1" "$2"); shift 2 ;;
+            --object)
+                need_value "$@"
+                [[ -f $2 && -r $2 ]] || die "cannot read BPF object: $2"
+                args+=("$1" "$2"); shift 2 ;;
+            --log-dir|--demo-root)
+                need_value "$@"
+                [[ -d $2 ]] || die "not a directory: $2"
+                if [[ $1 == --log-dir ]]; then
+                    log_dir=$(realpath -ms -- "$2") || die 'cannot normalize log directory'
+                    args+=("$1" "$log_dir")
+                else
+                    demo=true
+                    args+=("$1" "$2")
+                fi
+                shift 2 ;;
+            --rules-dir)
+                custom_rules=true
+                need_value "$@"
+                [[ -d $2 || ( -f $2 && -r $2 ) ]] || die "cannot read rules: $2"
+                args+=("$1" "$2"); shift 2 ;;
+            --config)
+                need_value "$@"
+                [[ -f $2 && -r $2 ]] || die "cannot read detector config: $2"
+                args+=("$1" "$2"); shift 2 ;;
+            --pid)
+                only_all=false
+                need_value "$@"
+                [[ $2 =~ ^[0-9]+$ ]] || usage_error '--pid must be a positive 32-bit TGID'
+                pid=${2#"${2%%[!0]*}"}
+                [[ -n $pid && ${#pid} -le 10 ]] && (( 10#$pid <= 4294967295 )) ||
+                    usage_error '--pid must be a positive 32-bit TGID'
+                args+=("$1" "$pid"); shift 2 ;;
+            *) usage_error "unknown start option: $1" ;;
+        esac
+    done
+    if $background && $check_object; then
+        usage_error '--check-object is foreground only'
+    fi
+    daemon=${MONITOR_DAEMON:-$root/build/runtime-monitor}
+    [[ -f $daemon && -x $daemon ]] || die "daemon is not executable: $daemon (build it with make daemon)"
+    [[ $daemon == /* ]] || daemon=$PWD/$daemon
+    local -a command=()
+    if $academic && { ! $dashboard || ! $only_all || $custom_rules; }; then
+        usage_error '--academic-demo requires the all-event dashboard, without --pid or --rules-dir'
+    fi
+    if $dashboard; then
+        ! $check_object && ! $demo || usage_error '--dashboard requires live monitoring'
+        [[ -n $log_dir ]] || usage_error '--dashboard requires --log-dir'
+        (( EUID == 0 )) && [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ ]] ||
+            die 'run dashboard startup with sudo from your ordinary administrator account'
+        $scope || args+=(--scope all)
+        [[ $log_dir == /* ]] || log_dir=$PWD/$log_dir
+        service_type=notify
+        kill_mode=mixed
+        local python
+        python=$(command -v python3) || die 'dashboard startup requires Python 3'
+        command=("$python" -I "$root/dashboard/supervise.py" "$SUDO_UID" "$port" "$log_dir")
+        ! $academic || command+=(--academic-demo)
+        command+=("$daemon" "${args[@]}")
+    else
+        ! $port_set || usage_error '--dashboard-port requires --dashboard'
+        if $check_object; then
+            exec "$daemon" "${args[@]}"
+        fi
+        lock=$(command -v flock) || die 'monitor startup requires flock'
+        command=("$lock" --nonblock --no-fork --conflict-exit-code 75 "$root" "$daemon" "${args[@]}")
+    fi
+    if ! $background; then
+        if ! $dashboard; then
+            exec {guard}<"$root" || die 'cannot open the checkout lock'
+            "$lock" --nonblock "$guard" || die 'a monitor is already running for this checkout'
+            exec "$daemon" "${args[@]}"
+        fi
+        exec "${command[@]}"
+    fi
+
+    manager_identity
+    local description=$identity
+    if [[ -n $log_dir ]]; then
+        description+=:"$(printf '%s' "$log_dir" | od -An -v -tx1 | tr -d '[:space:]')"
+    fi
+    command -v systemd-run >/dev/null || die 'background start requires systemd-run'
+    local -a timeouts=()
+    if $dashboard; then
+        timeouts=(--property=TimeoutStartSec=15s --property=TimeoutStopSec=15s)
+    else
+        "$lock" --nonblock "$root" true || die 'a monitor is already running for this checkout'
+    fi
+    systemd-run "$manager" --no-ask-password --quiet --collect --expand-environment=no --unit="$unit" \
+        --description="$description" --service-type="$service_type" --working-directory="$PWD" \
+        --property=KillMode="$kill_mode" "${timeouts[@]}" -- "${command[@]}" ||
+        die 'background start failed; check systemd and daemon permissions'
+    if $dashboard; then
+        printf 'Started %s with dashboard at http://127.0.0.1:%s\n' "$unit" "$port"
+        printf 'Live JSONL directory: %s\n' "$log_dir"
+        printf 'Dashboard username: monitor. Read its password with sudo cat -- %q\n' "$log_dir/dashboard-token"
+    else
+        printf 'Started %s. Check monitor status or the service journal for startup errors.\n' "$unit"
+    fi
+}
+
+read_log() {
+    local path=$1 follow=false
+    shift
+    while (( $# )); do
+        case $1 in
+            --file) need_value "$@"; path=$2; shift 2 ;;
+            --follow) follow=true; shift ;;
+            *) usage_error "unknown log option: $1" ;;
+        esac
+    done
+    [[ -f $path && -r $path ]] || die "cannot read JSONL log: $path (check --log-dir and reader permissions)"
+    [[ $path == /* ]] || path=$PWD/$path
+    if $follow; then
+        exec tail -n 10 -F -- "$path"
+    fi
+    exec cat -- "$path"
+}
+
+canonical_destination() {
+    python3 -c '
+import ipaddress, socket, sys
+value = sys.argv[1]
+try:
+    if "%" in value or ("/" in value and not sys.argv[2]):
+        raise ValueError
+    address = ipaddress.ip_network(value, strict=False) if "/" in value else ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address):
+        print(socket.inet_ntop(socket.AF_INET6, address.packed))
+    else:
+        print(address)
+except ValueError:
+    sys.exit(1)
+' "$1" "${2:-}"
+}
+
+network_port() {
+    local value=$1
+    [[ $value =~ ^[0-9]{1,5}$ ]] && (( 10#$value <= 65535 )) || return 1
+    printf '%s\n' "$((10#$value))"
+}
+
+# The JSON schema does not guarantee table comments, so verify the displayed
+# table marker separately from the structured chain and rule ownership checks.
+owned_network_table() {
+    local marker='^[[:space:]]*comment[[:space:]]+"runtime-security-monitor"[[:space:]]*$'
+    description=$(nft -a list table inet runtime_monitor_restrict) ||
+        die 'cannot inspect the monitor restriction table'
+    [[ $(sed -n '2p' <<< "$description") =~ $marker ]] ||
+        die 'refusing to manage a table without the monitor ownership marker'
+    network_table=$(nft -j -a list table inet runtime_monitor_restrict) ||
+        die 'cannot inspect the monitor restriction rules'
+    jq -e '
+        .nftables as $entries |
+        ([$entries[] | select(.table)] | length == 1) and
+        ([$entries[] | select(.chain)] | length == 1) and
+        all($entries[];
+            if .table then .table.family == "inet" and .table.name == "runtime_monitor_restrict"
+            elif .chain then .chain.family == "inet" and .chain.table == "runtime_monitor_restrict"
+                and .chain.name == "output" and .chain.type == "filter" and .chain.hook == "output"
+                and .chain.prio == 0 and .chain.policy == "accept"
+            elif .rule then .rule.family == "inet" and .rule.table == "runtime_monitor_restrict"
+                and .rule.chain == "output" and .rule.comment == "runtime-monitor-managed"
+            else has("metainfo") end)
+    ' >/dev/null <<< "$network_table" || die 'refusing to manage an unexpected restriction table'
+}
+
+network_restrict() {
+    local action=${1:-} destination= port= protocol= handle= apply=false
+    local network_table= description= inventory= lock
+    (( $# )) && shift
+    case $action in add|list|remove|clear) ;; *) usage_error 'network restrict expects add, list, remove, or clear' ;; esac
+    while (( $# )); do
+        case "$action:$1" in
+            add:--destination) need_value "$@"; destination=$2; shift 2 ;;
+            add:--port) need_value "$@"; port=$2; shift 2 ;;
+            add:--protocol) need_value "$@"; protocol=$2; shift 2 ;;
+            remove:--handle) need_value "$@"; handle=$2; shift 2 ;;
+            add:--apply|remove:--apply|clear:--apply) apply=true; shift ;;
+            *) usage_error "unknown restriction option: $1" ;;
+        esac
+    done
+    local -a rule=()
+    case $action in
+        add)
+            destination=$(canonical_destination "$destination" cidr) ||
+                usage_error '--destination must be a valid literal IP address or CIDR'
+            if [[ -n $port ]]; then
+                port=$(network_port "$port") && (( port > 0 )) ||
+                    usage_error '--port must be from 1 to 65535'
+                [[ $protocol == tcp || $protocol == udp ]] || usage_error '--port requires --protocol tcp or udp'
+            elif [[ -n $protocol ]]; then
+                usage_error '--protocol requires --port'
+            fi
+            local family=ip
+            [[ $destination == *:* ]] && family=ip6
+            rule=(add rule inet runtime_monitor_restrict output "$family" daddr "$destination")
+            [[ -z $port ]] || rule+=("$protocol" dport "$port")
+            rule+=(counter drop comment '"runtime-monitor-managed"')
+            ;;
+        remove)
+            [[ $handle =~ ^[1-9][0-9]{0,19}$ ]] || usage_error 'remove requires a positive --handle from list'
+            rule=(delete rule inet runtime_monitor_restrict output handle "$handle")
+            ;;
+        clear) rule=(delete table inet runtime_monitor_restrict) ;;
+    esac
+    if [[ $action != list ]] && ! $apply; then
+        if [[ $action == clear ]]; then
+            printf 'Planned removal only: nft %s\n' "${rule[*]}"
+        else
+            printf 'Plan only (no changes made): nft %s\n' "${rule[*]}"
+        fi
+        printf 'Scope: local output for matching destinations, across processes.\n'
+        return
+    fi
+    if $apply; then
+        (( EUID == 0 )) || die 'applying a restriction requires an administrator-run CLI'
+    fi
+    command -v nft >/dev/null || die 'network restriction controls require nft'
+    command -v jq >/dev/null || die 'network restriction controls require jq'
+    if $apply; then
+        # /run is administrator-owned on the native host. Serialize this CLI's edits.
+        umask 077
+        exec {lock}>/run/runtime-monitor-network.lock || die 'cannot open network control lock'
+        flock -n "$lock" || die 'another network control operation is running'
+    fi
+    if [[ $action == add ]]; then
+        inventory=$(nft -j list tables) || die 'cannot query the nftables inventory'
+        if jq -e '.nftables | type == "array" and all(.[]; has("metainfo") or has("table"))' >/dev/null <<< "$inventory" &&
+            jq -e '.nftables | all(.[]; .table.family != "inet" or .table.name != "runtime_monitor_restrict")' >/dev/null <<< "$inventory"; then
+            {
+                printf '%s\n' 'create table inet runtime_monitor_restrict { comment "runtime-security-monitor"; }'
+                printf '%s\n' 'create chain inet runtime_monitor_restrict output { type filter hook output priority 0; policy accept; }'
+                printf '%s\n' "${rule[*]}"
+            } | nft -f - || die 'could not install the monitor-owned output restriction'
+            printf 'Applied restriction for %s. Use network restrict list to see its handle.\n' "$destination"
+            return
+        fi
+    fi
+
+    owned_network_table
+    if [[ $action == list ]]; then
+        printf '%s\n' "$description"
+        return
+    fi
+    if [[ $action == remove ]]; then
+        jq -e --arg handle "$handle" '
+            any(.nftables[] | .rule?; . != null and (.handle | tostring) == $handle)
+        ' >/dev/null <<< "$network_table" || die 'no managed restriction has that handle'
+    elif [[ $action == clear ]]; then
+        local table_handle
+        table_handle=$(jq -er '.nftables[] | .table? | select(.) | .handle | tostring' <<< "$network_table") ||
+            die 'cannot identify the monitor table handle'
+        [[ $table_handle =~ ^[1-9][0-9]{0,19}$ ]] || die 'invalid monitor table handle'
+        rule=(delete table inet handle "$table_handle")
+    fi
+    nft "${rule[@]}" || die 'nft rejected the restriction operation'
+    printf 'Network restriction %s completed.\n' "$action"
+}
+
+read_network() {
+    if [[ ${1:-} == restrict ]]; then shift; network_restrict "$@"; return; fi
+    local path=$events_path pid=0 json=false destination= port=-1 family=
+    while (( $# )); do
+        case $1 in
+            --file) need_value "$@"; path=$2; shift 2 ;;
+            --pid)
+                need_value "$@"
+                [[ $2 =~ ^[0-9]+$ ]] || usage_error '--pid must be a positive 32-bit TGID'
+                pid=${2#"${2%%[!0]*}"}
+                [[ -n $pid && ${#pid} -le 10 ]] && (( 10#$pid <= 4294967295 )) ||
+                    usage_error '--pid must be a positive 32-bit TGID'
+                shift 2 ;;
+            --destination)
+                need_value "$@"
+                destination=$(canonical_destination "$2") || usage_error '--destination must be a literal IP address'
+                shift 2 ;;
+            --port)
+                need_value "$@"
+                port=$(network_port "$2") || usage_error '--port must be between 0 and 65535'
+                shift 2 ;;
+            --family)
+                need_value "$@"
+                [[ $2 == IPv4 || $2 == IPv6 ]] || usage_error '--family must be IPv4 or IPv6'
+                family=$2; shift 2 ;;
+            --json) json=true; shift ;;
+            *) usage_error "unknown network option: $1" ;;
+        esac
+    done
+    [[ -f $path && -r $path ]] || die "cannot read JSONL log: $path (check --log-dir and reader permissions)"
+    command -v jq >/dev/null || die 'network view requires jq'
+    [[ $path == /* ]] || path=$PWD/$path
+    local filter='select(.event_type == "NETWORK_CONNECT" and
+        ($pid == 0 or .process.tgid == $pid) and
+        ($ip == "" or .payload.destination_address == $ip) and
+        ($port < 0 or .payload.destination_port == $port) and
+        ($af == "" or (.payload.address_family // .payload.family) == $af)) |
+      {run_id, event_id, timestamp_monotonic_ns, pid: .process.tgid,
+       process_start_ns: (.process.start_ns // null), process_name: (.process.comm // null),
+       executable: (.process.executable // null), destination_ip: (.payload.destination_address // null),
+       destination_port: (.payload.destination_port // null),
+       address_family: (.payload.address_family // .payload.family // null),
+       connection_phase: (.payload.connection_phase // .phase // "attempt"),
+       connection_outcome: (.payload.connection_outcome // .outcome // "unknown")}'
+    local -a query=(--argjson pid "$pid" --arg ip "$destination" --argjson port "$port" --arg af "$family")
+    if $json; then
+        jq -c "${query[@]}" "$filter" -- "$path"
+    else
+        jq -r "${query[@]}" "$filter"' | [.timestamp_monotonic_ns, .pid, (.process_name // "?"),
+            (.address_family // "?"), (.destination_ip // "?"), (.destination_port // "?"),
+            .connection_phase, .connection_outcome] | @tsv' -- "$path" |
+            awk 'BEGIN { print "MONOTONIC_NS\tPID\tPROCESS\tFAMILY\tDESTINATION\tPORT\tPHASE\tOUTCOME" } { print }'
+    fi
+}
+
+containment() {
+    local action=$1 directory=$root/logs alert= approved=false daemon
+    shift
+    while (( $# )); do
+        case $1 in
+            --log-dir) need_value "$@"; directory=$2; shift 2 ;;
+            --alert) need_value "$@"; alert=$2; shift 2 ;;
+            --approve) approved=true; shift ;;
+            *) usage_error "unknown containment option: $1" ;;
+        esac
+    done
+    [[ -n $alert ]] || usage_error 'containment requires --alert ID'
+    local -a args=(containment "$action" --log-dir "$directory" --alert "$alert")
+    if [[ $action == status ]]; then
+        ! $approved || usage_error 'containment status takes no --approve flag'
+    else
+        $approved || usage_error "$action requires explicit --approve"
+        args+=(--approve)
+    fi
+    daemon=${MONITOR_DAEMON:-$root/build/runtime-monitor}
+    [[ -f $daemon && -x $daemon ]] || die "daemon is not executable: $daemon (build it with make daemon)"
+    exec "$daemon" "${args[@]}"
+}
+
+sandbox_command() {
+    local action=${1:-} directory=$root/logs demo= approve=false runner daemon
+    [[ $action == run || $action == status ]] || usage_error 'sandbox expects run or status'
+    shift
+    while (( $# )); do
+        case $1 in
+            --log-dir) need_value "$@"; directory=$2; shift 2 ;;
+            --demo) need_value "$@"; demo=$2; shift 2 ;;
+            --approve) approve=true; shift ;;
+            *) usage_error "unknown sandbox option: $1" ;;
+        esac
+    done
+    if [[ $action == status ]]; then
+        [[ -z $demo ]] && ! $approve || usage_error 'sandbox status accepts only --log-dir'
+        read_log "$directory/sandbox.jsonl"
+        return
+    fi
+    [[ $demo == checks || $demo == wall || $demo == cpu ]] ||
+        usage_error 'choose --demo checks, wall or cpu'
+    $approve || usage_error 'sandbox run requires explicit --approve'
+    (( EUID == 0 )) || die 'sandbox run requires an administrator-run CLI'
+    daemon=${MONITOR_DAEMON:-$root/build/runtime-monitor}
+    runner=$(dirname -- "$daemon")/runtime-monitor-sandbox
+    [[ -x $runner ]] || die "sandbox launcher is not executable: $runner (build it with make daemon)"
+    exec "$runner" --demo "$demo" --log-dir "$directory" --approve
+}
+
+command_name=${1:-help}
+if (( $# )); then shift; fi
+case $command_name in
+    help|-h|--help)
+        (( $# == 0 )) || usage_error 'help takes no arguments'
+        usage ;;
+    start) start_daemon "$@" ;;
+    stop|status)
+        expected_log_dir=
+        if (( $# )); then
+            [[ $# == 2 && $1 == --log-dir ]] || usage_error "$command_name accepts only --log-dir"
+            need_value "$@"
+            expected_log_dir=$(realpath -ms -- "$2") || die 'cannot normalize log directory'
+        fi
+        manager_identity
+        if ! read_service; then
+            if [[ $command_name == status ]]; then
+                printf 'Events log: %s\nAlerts log: %s\n' "$events_path" "$alerts_path"
+            fi
+            printf 'No managed background service is running. Foreground runs use terminal controls.\n'
+            exit 3
+        fi
+        [[ -z $expected_log_dir || $expected_log_dir == "$service_log_dir" ]] ||
+            die 'the managed service does not report that log directory'
+        if [[ $command_name == stop ]]; then
+            systemctl "$manager" --no-ask-password stop -- "$unit" || die "could not stop $unit"
+            printf 'Stopped %s.\n' "$unit"
+        else
+            if [[ -n $service_log_dir ]]; then
+                events_path=$service_log_dir/events.jsonl
+                alerts_path=$service_log_dir/alerts.jsonl
+                printf 'Sandbox log: %s\n' "$service_log_dir/sandbox.jsonl"
+            fi
+            printf 'Events log: %s\nAlerts log: %s\n' "$events_path" "$alerts_path"
+            printf 'Background service: %s (%s, PID %s)\n' "$unit" "$active_state" "${main_pid:-unknown}"
+        fi ;;
+    events) read_log "$events_path" "$@" ;;
+    alerts) read_log "$alerts_path" "$@" ;;
+    network) read_network "$@" ;;
+    sandbox) sandbox_command "$@" ;;
+    quarantine|release|terminate) containment "$command_name" "$@" ;;
+    containment)
+        [[ ${1:-} == status ]] || usage_error 'use containment status or quarantine, release, terminate'
+        shift
+        containment status "$@" ;;
+    *) usage_error "unknown command: $command_name" ;;
+esac
