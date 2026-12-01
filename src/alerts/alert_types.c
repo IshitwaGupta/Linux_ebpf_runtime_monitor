@@ -67,6 +67,8 @@ bool mon_alert_details_valid(const struct mon_alert_details *details)
         !details->evidence_count || details->evidence_count > MON_DISPATCH_MAX_EVIDENCE ||
         !details->explanation[0] || !memchr(details->explanation, '\0', sizeof(details->explanation)) ||
         !memchr(details->finding_key, '\0', sizeof(details->finding_key)) ||
+        !memchr(details->correlation_pattern, '\0', sizeof(details->correlation_pattern)) ||
+        (details->correlation_pattern[0] && details->correlation == MON_CORR_NONE) ||
         !valid_process(&details->process) || !mon_alert_correlation_name(details->correlation) ||
         details->score_factor_count > MON_DETECTOR_MAX_FACTORS)
         return false;

@@ -10,6 +10,8 @@
 #define MON_ALERT_MAX_EVIDENCE   16
 #define MON_ALERT_REASON_MAX     160
 #define MON_ALERT_SUMMARY_MAX    256
+#define MON_CORRELATION_ID_MAX     16
+#define MON_CORRELATION_MAX_STEPS   3
 
 struct mon_detector;
 
@@ -20,6 +22,25 @@ enum mon_correlation_kind {
     MON_CORR_PROCESS_BURST = 2,  /* Multiple rule hits within one process generation */
     MON_CORR_ANCESTRY_CHAIN = 3, /* Parent/child sequence within correlation window */
 };
+
+/* Public descriptions of the built-in tag-driven sequences. */
+struct mon_correlation_step {
+    enum mon_event_type event_type;
+    const char *tags[2];
+};
+
+struct mon_correlation_pattern {
+    const char *id;
+    const char *name;
+    mon_u64 window_ns;
+    mon_u32 bonus;
+    size_t step_count;
+    struct mon_correlation_step steps[MON_CORRELATION_MAX_STEPS];
+};
+
+const struct mon_correlation_pattern *mon_detector_patterns(size_t *count);
+bool mon_correlation_step_matches_rule(const struct mon_correlation_step *step,
+                                        const struct mon_rule *rule);
 
 /* One explainable contribution to a process or alert risk score. */
 struct mon_score_factor {
@@ -46,6 +67,7 @@ struct mon_alert {
     enum mon_severity severity;
     mon_u32 risk_score;
     enum mon_correlation_kind correlation;
+    char correlation_pattern[MON_CORRELATION_ID_MAX]; /* Optional built-in pattern ID. */
     struct mon_process_snapshot process;
     bool process_generation_unknown;
     struct mon_process_id ancestor; /* Non-zero TGID when linked to an ancestor generation. */

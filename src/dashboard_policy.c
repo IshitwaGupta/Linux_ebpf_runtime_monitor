@@ -74,6 +74,7 @@ static int add_conditions(struct mon_json_record *record, size_t index, const vo
         struct values values;
     } clauses[] = {
         {"path_prefix", c->path_prefix_count, {c->path_prefixes, sizeof(c->path_prefixes[0]), NULL, NULL}},
+        {"path_exact", c->exact_path_count, {c->exact_paths, sizeof(c->exact_paths[0]), NULL, NULL}},
         {"comm", c->comm_count, {c->comms, sizeof(c->comms[0]), NULL, NULL}},
         {"destination_port", c->destination_port_count, {c->destination_ports, 0, port, NULL}},
         {"destination_address", c->destination_addr_count, {c->destination_addrs, 0, NULL, network}},
@@ -136,6 +137,57 @@ static int add_detector(struct mon_json_record *record, size_t index, const void
     return result;
 }
 
+struct correlation_policy {
+    const struct mon_correlation_pattern *patterns;
+    const struct mon_rule_set *rules;
+    const struct mon_detector_config *config;
+};
+
+struct pattern_policy {
+    const struct mon_correlation_pattern *pattern;
+    const struct mon_rule_set *rules;
+};
+
+static int add_tag(struct mon_json_record *record, size_t index, const void *context)
+{
+    const struct mon_correlation_step *step = context;
+    return add_text(record, "value", step->tags[index]);
+}
+
+static int add_stage(struct mon_json_record *record, size_t index, const void *context)
+{
+    const struct pattern_policy *policy = context;
+    const struct mon_correlation_step *step = &policy->pattern->steps[index];
+    bool has_rule = false;
+    for (size_t i = 0; i < policy->rules->count; ++i) {
+        const struct mon_rule *rule = &policy->rules->rules[i];
+        if (rule->enabled && mon_correlation_step_matches_rule(step, rule)) {
+            has_rule = true;
+            break;
+        }
+    }
+    int result = add_text(record, "event_type", mon_event_name(step->event_type));
+    if (!result) result = mon_json_add_bool(record, "has_enabled_rule", has_rule);
+    if (!result) result = mon_json_add_object_array(record, "tags", step->tags[1] ? 2 : 1, add_tag, step);
+    return result;
+}
+
+static int add_pattern(struct mon_json_record *record, size_t index, const void *context)
+{
+    const struct correlation_policy *policy = context;
+    const struct mon_correlation_pattern *pattern = &policy->patterns[index];
+    struct pattern_policy stages = {pattern, policy->rules};
+    mon_u64 window = policy->config->correlation_window_ns;
+    if (pattern->window_ns < window)
+        window = pattern->window_ns;
+    int result = add_text(record, "id", pattern->id);
+    if (!result) result = add_text(record, "name", pattern->name);
+    if (!result) result = mon_json_add_uint(record, "window_ns", window);
+    if (!result) result = mon_json_add_uint(record, "bonus", pattern->bonus);
+    if (!result) result = mon_json_add_object_array(record, "steps", pattern->step_count, add_stage, &stages);
+    return result;
+}
+
 static int write_policy(FILE *stream, const struct mon_rule_set *rules,
                         const struct mon_detector_config *config, uint64_t run_id)
 {
@@ -144,6 +196,12 @@ static int write_policy(FILE *stream, const struct mon_rule_set *rules,
     if (!result) result = mon_log_add_run_id(record, run_id);
     if (!result && rules) result = mon_json_add_object(record, "detector", add_detector, config);
     if (!result) result = mon_json_add_object_array(record, "rules", rules ? rules->count : 0, add_rule, rules);
+    if (!result && rules) {
+        size_t count;
+        const struct mon_correlation_pattern *patterns = mon_detector_patterns(&count);
+        const struct correlation_policy policy = {patterns, rules, config};
+        result = mon_json_add_object_array(record, "correlation_patterns", count, add_pattern, &policy);
+    }
     const char *text;
     size_t length;
     if (!result) result = mon_json_serialize(record, &text, &length);

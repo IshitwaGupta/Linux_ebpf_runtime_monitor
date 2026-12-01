@@ -145,6 +145,8 @@ int mon_alert_to_json(struct mon_json_record **out, const struct mon_dispatched_
         result = mon_json_add_uint(record, "trigger_event_id", details->trigger_event_id);
     if (!result && details->correlation != MON_CORR_NONE)
         result = add_text(record, "correlation", mon_alert_correlation_name(details->correlation));
+    if (!result && details->correlation_pattern[0])
+        result = add_text(record, "correlation_pattern", details->correlation_pattern);
     if (!result && details->ancestor.tgid)
         result = mon_json_add_object(record, "ancestor", add_ancestor, &details->ancestor);
     if (!result && details->score_factor_count)

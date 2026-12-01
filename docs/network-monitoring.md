@@ -16,7 +16,7 @@ sudo bin/monitor network --file "$PWD/logs/live/events.jsonl" --pid 1234 --port 
 
 ## Rule format
 
-The daemon loads every `.yaml` and `.yml` file in `rules/` at startup. Use `--rules-dir PATH` for an alternate directory. The C loader uses libyaml, rejects unknown and duplicate keys, validates event/severity/condition values, and rejects duplicate rule IDs across files. Supported conditions are `path_prefix`, `comm`, `destination_port`, `destination_address` (literal IP or CIDR), credential `operation`, `parent_comm`, `parent_path_prefix`, `target_uid`, and `connection_attempts`. Conditions combine with AND. Path-prefix matching requires a path boundary, so `/etc/shadow-backup` does not match `/etc/shadow`.
+The daemon loads every `.yaml` and `.yml` file in `rules/` at startup. Use `--rules-dir PATH` for an alternate directory. The C loader uses libyaml, rejects unknown and duplicate keys, validates event/severity/condition values, and rejects duplicate rule IDs across files. Supported conditions are `path_prefix`, `path_exact`, `comm`, `destination_port`, `destination_address` (literal IP or CIDR), credential `operation`, `parent_comm`, `parent_path_prefix`, `target_uid`, and `connection_attempts`. Conditions combine with AND. Path-prefix matching requires a path boundary, so `/etc/shadow-backup` does not match `/etc/shadow`.
 
 The network rules include:
 

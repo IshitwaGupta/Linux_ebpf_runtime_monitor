@@ -28,6 +28,42 @@ int __wrap_mon_containment_host_context(char boot[MON_BOOT_ID_BYTES])
     return 0;
 }
 
+static void feed_exec(struct mon_collector *collector, struct mon_event_header hdr,
+                      const char *path, const char *comm)
+{
+    struct mon_process_exec_event exec = {.hdr = hdr, .old_pid = hdr.pid};
+    exec.hdr.event_type = MON_EVENT_PROCESS_EXEC;
+    exec.hdr.event_size = sizeof(exec);
+    exec.hdr.flags |= MON_FLAG_PATH_VALID | MON_FLAG_COMM_VALID;
+    strcpy(exec.filename, path);
+    strcpy(exec.hdr.comm, comm);
+    exec.filename_len = (mon_u16)strlen(exec.filename);
+    assert(mon_collector_record(collector, &exec, sizeof(exec)) == 0);
+}
+
+static void feed_file(struct mon_collector *collector, struct mon_event_header hdr, const char *path)
+{
+    struct mon_file_open_event file = {.hdr = hdr, .syscall_kind = MON_FILE_SYSCALL_OPENAT};
+    file.hdr.event_type = MON_EVENT_FILE_OPEN;
+    file.hdr.event_size = sizeof(file);
+    file.hdr.flags |= MON_FLAG_PATH_VALID;
+    strcpy(file.path, path);
+    file.path_len = (mon_u16)strlen(file.path);
+    assert(mon_collector_record(collector, &file, sizeof(file)) == 0);
+}
+
+static void feed_net(struct mon_collector *collector, struct mon_event_header hdr, mon_u16 port)
+{
+    struct mon_net_connect_event net = {
+        .hdr = hdr, .family = MON_AF_INET, .dst_port = port, .addr_len = 16,
+        .semantics = MON_NET_SEM_CONNECT_ATTEMPT, .dst_addr = {127, 0, 0, 1},
+    };
+    net.hdr.event_type = MON_EVENT_NET_CONNECT;
+    net.hdr.event_size = sizeof(net);
+    net.hdr.flags |= MON_FLAG_ENDPOINT_VALID;
+    assert(mon_collector_record(collector, &net, sizeof(net)) == 0);
+}
+
 static void feed_correlated(struct mon_collector *collector)
 {
     struct timespec now, delay = {.tv_nsec = 100000000};
@@ -36,39 +72,78 @@ static void feed_correlated(struct mon_collector *collector)
     mon_u32 pid = (mon_u32)getpid();
     struct mon_event_header hdr = {
         .schema_version = MON_SCHEMA_VERSION, .pid = pid, .tid = pid,
-        .start_time_ns = 1, .flags = MON_FLAG_START_TIME_VALID,
+        .start_time_ns = 1, .flags = MON_FLAG_START_TIME_VALID, .timestamp_ns = timestamp - 2,
     };
-    struct mon_process_exec_event exec = {.hdr = hdr, .old_pid = pid, .filename = "/tmp/fixture"};
-    exec.hdr.event_type = MON_EVENT_PROCESS_EXEC;
-    exec.hdr.event_size = sizeof(exec);
-    exec.hdr.flags |= MON_FLAG_PATH_VALID;
-    exec.hdr.timestamp_ns = timestamp - 2;
-    exec.filename_len = (mon_u16)strlen(exec.filename);
-    assert(mon_collector_record(collector, &exec, sizeof(exec)) == 0);
-    struct mon_file_open_event file = {.hdr = hdr, .syscall_kind = MON_FILE_SYSCALL_OPENAT,
-                                       .path = "/tmp/fixture"};
-    file.hdr.event_type = MON_EVENT_FILE_OPEN;
-    file.hdr.event_size = sizeof(file);
-    file.hdr.flags |= MON_FLAG_PATH_VALID;
-    file.hdr.timestamp_ns = timestamp - 1;
-    file.path_len = (mon_u16)strlen(file.path);
-    assert(mon_collector_record(collector, &file, sizeof(file)) == 0);
-    struct mon_net_connect_event net = {
-        .hdr = hdr, .family = MON_AF_INET, .dst_port = 4444, .addr_len = 16,
-        .semantics = MON_NET_SEM_CONNECT_ATTEMPT, .dst_addr = {127, 0, 0, 1},
-    };
-    net.hdr.event_type = MON_EVENT_NET_CONNECT;
-    net.hdr.event_size = sizeof(net);
-    net.hdr.flags |= MON_FLAG_ENDPOINT_VALID;
-    net.hdr.timestamp_ns = timestamp;
-    assert(mon_collector_record(collector, &net, sizeof(net)) == 0);
+    feed_exec(collector, hdr, "/tmp/fixture", "fixture");
+    ++hdr.timestamp_ns;
+    feed_file(collector, hdr, "/tmp/fixture");
+    ++hdr.timestamp_ns;
+    feed_net(collector, hdr, 4444);
     assert(mon_network_activity_count(collector->network_activity) == 1);
+}
+
+static void feed_patterns(struct mon_collector *collector)
+{
+    /* All observations are synthetic wire records. */
+    struct mon_event_header hdr = {
+        .schema_version = MON_SCHEMA_VERSION, .pid = 44001, .tid = 44001,
+        .start_time_ns = 1, .flags = MON_FLAG_START_TIME_VALID,
+        .timestamp_ns = UINT64_C(1000000000),
+    };
+    feed_file(collector, hdr, "/home/fixture/notes.txt");
+    ++hdr.timestamp_ns;
+    feed_net(collector, hdr, 8080);
+
+    ++hdr.timestamp_ns;
+    feed_exec(collector, hdr, "/tmp/fixture", "bash"); /* Also matches shell on this event. */
+    ++hdr.timestamp_ns;
+    feed_file(collector, hdr, "/etc/shadow");
+    ++hdr.timestamp_ns;
+    struct mon_process_fork_event fork = {
+        .hdr = hdr, .creator_tgid = hdr.pid, .creator_tid = hdr.tid,
+        .child_tgid = 44002, .child_tid = 44002, .child_start_time_ns = hdr.timestamp_ns,
+        .child_ppid = hdr.pid,
+    };
+    fork.hdr.event_type = MON_EVENT_PROCESS_FORK;
+    fork.hdr.event_size = sizeof(fork);
+    fork.hdr.flags |= MON_FLAG_CHILD_ID_VALID | MON_FLAG_CHILD_PPID_VALID;
+    assert(mon_collector_record(collector, &fork, sizeof(fork)) == 0);
+
+    struct mon_event_header child = hdr;
+    child.pid = child.tid = fork.child_tgid;
+    child.start_time_ns = fork.child_start_time_ns;
+    child.ppid = hdr.pid;
+    child.flags |= MON_FLAG_PPID_VALID;
+    ++child.timestamp_ns;
+    feed_exec(collector, child, "/usr/bin/bash", "bash");
+    ++child.timestamp_ns;
+    feed_net(collector, child, 4444);
+    ++child.timestamp_ns;
+    feed_net(collector, child, 4444);
+    hdr.timestamp_ns = child.timestamp_ns + 1;
+    feed_file(collector, hdr, "/etc/shadow");
+
+    hdr.pid = hdr.tid = 44003;
+    hdr.start_time_ns = ++hdr.timestamp_ns;
+    ++hdr.timestamp_ns;
+    feed_file(collector, hdr, "/etc/ssh/fixture");
+    ++hdr.timestamp_ns;
+    struct mon_cred_change_event cred = {
+        .hdr = hdr, .operation = MON_CRED_OP_SETUID, .nargs = 1, .requested = {1000},
+    };
+    cred.hdr.event_type = MON_EVENT_CRED_CHANGE;
+    cred.hdr.event_size = sizeof(cred);
+    assert(mon_collector_record(collector, &cred, sizeof(cred)) == 0);
+    ++hdr.timestamp_ns;
+    feed_net(collector, hdr, 4444);
+    assert(mon_network_activity_count(collector->network_activity) == 4);
 }
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--correlated")));
-    prove_fixture_identity = argc == 3;
+    bool patterns = argc == 3 && !strcmp(argv[2], "--patterns");
+    prove_fixture_identity = argc == 3 && !strcmp(argv[2], "--correlated");
+    assert(argc == 2 || patterns || prove_fixture_identity);
     struct mon_event_processor_config config = {
         .tracker = {.capacity = 32, .idle_ttl_ns = UINT64_C(60000000000), .reorder_window_ns = UINT64_C(1000000)},
         .history_capacity = prove_fixture_identity ? 1 : 32,
@@ -84,8 +159,11 @@ int main(int argc, char **argv)
         .on_event = mon_prototype_output_event, .event_context = &output,
         .network_activity = output.network_activity, .network_run_id = output.run_id,
     };
-    if (prove_fixture_identity) {
-        feed_correlated(&collector);
+    if (patterns || prove_fixture_identity) {
+        if (patterns)
+            feed_patterns(&collector);
+        else
+            feed_correlated(&collector);
         assert(mon_prototype_output_close(&output) == 0);
         mon_event_processor_destroy(processor);
         return 0;

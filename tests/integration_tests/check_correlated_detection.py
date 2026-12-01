@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory(prefix="monitor-correlation-") as temporary:
     correlated = [entry["r"] for entry in data.alerts({"sev": "CRITICAL"})]
     alert, = correlated
     assert alert["correlation"] == "process_sequence"
+    assert "correlation_pattern" not in alert
     assert alert["score"] == 85 and alert["trigger_event_id"] == 3
     assert alert["process"]["tgid"] > 1 and alert["process"]["start_ns"] == 1
     proof = alert["containment_identity"]

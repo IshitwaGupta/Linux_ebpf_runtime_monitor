@@ -215,7 +215,7 @@ static int parse_conditions(yaml_document_t *doc, yaml_node_t *node, struct mon_
 {
     if (!node || node->type != YAML_MAPPING_NODE)
         return -1;
-    static const char *const keys[] = {"path_prefix", "comm", "destination_port", "destination_address",
+    static const char *const keys[] = {"path_prefix", "path_exact", "comm", "destination_port", "destination_address",
         "operation", "parent_comm", "parent_path_prefix", "target_uid", "connection_attempts"};
     if (mapping_keys_valid(doc, node, keys, sizeof(keys) / sizeof(keys[0]))) return -1;
     for (yaml_node_pair_t *pair = node->data.mapping.pairs.start;
@@ -227,6 +227,13 @@ static int parse_conditions(yaml_document_t *doc, yaml_node_t *node, struct mon_
         if (!strcmp(key, "path_prefix")) {
             if (append_text(doc, value, &c->path_prefixes[0][0], &c->path_prefix_count, MON_MAX_PATH_LEN)) return -1;
             c->present_mask |= MON_RULE_COND_PATH_PREFIX;
+        } else if (!strcmp(key, "path_exact")) {
+            if (append_text(doc, value, &c->exact_paths[0][0], &c->exact_path_count, MON_MAX_PATH_LEN))
+                return -1;
+            for (size_t i = 0; i < c->exact_path_count; ++i)
+                if (c->exact_paths[i][0] != '/')
+                    return -1;
+            c->present_mask |= MON_RULE_COND_PATH_EXACT;
         } else if (!strcmp(key, "comm")) {
             if (append_text(doc, value, &c->comms[0][0], &c->comm_count, MON_TASK_COMM_LEN)) return -1;
             c->present_mask |= MON_RULE_COND_COMM;
@@ -321,7 +328,7 @@ static int parse_rule(yaml_document_t *doc, yaml_node_t *node, const char *path,
         goto invalid;
     if ((rule->conditions.present_mask & MON_RULE_COND_CRED_OP) && rule->event_type != MON_EVENT_CRED_CHANGE)
         goto invalid;
-    if ((rule->conditions.present_mask & MON_RULE_COND_PATH_PREFIX) &&
+    if ((rule->conditions.present_mask & (MON_RULE_COND_PATH_PREFIX | MON_RULE_COND_PATH_EXACT)) &&
         rule->event_type != MON_EVENT_PROCESS_EXEC && rule->event_type != MON_EVENT_PROCESS_EXEC_ATTEMPT &&
         rule->event_type != MON_EVENT_FILE_OPEN)
         goto invalid;
@@ -677,14 +684,22 @@ bool mon_rule_matches_event(const struct mon_rule *rule, const struct mon_enrich
     const struct mon_rule_conditions *c = &rule->conditions;
     const struct mon_event_header *h = &event->event.header;
     bool matched = true;
-    if (c->present_mask & MON_RULE_COND_PATH_PREFIX) {
+    if (c->present_mask & (MON_RULE_COND_PATH_PREFIX | MON_RULE_COND_PATH_EXACT)) {
         const char *path = NULL;
         if (h->flags & MON_FLAG_PATH_VALID) {
             if (h->event_type == MON_EVENT_PROCESS_EXEC) path = event->event.wire.exec.filename;
             else if (h->event_type == MON_EVENT_PROCESS_EXEC_ATTEMPT) path = event->event.wire.exec_attempt.path;
             else if (h->event_type == MON_EVENT_FILE_OPEN) path = event->event.wire.file.path;
         }
-        matched = path && !(h->flags & MON_FLAG_PATH_TRUNCATED) && path_in(path, (char (*)[MON_MAX_PATH_LEN])c->path_prefixes, c->path_prefix_count);
+        matched = path && !(h->flags & MON_FLAG_PATH_TRUNCATED);
+        if (matched && (c->present_mask & MON_RULE_COND_PATH_PREFIX))
+            matched = path_in(path, (char (*)[MON_MAX_PATH_LEN])c->path_prefixes, c->path_prefix_count);
+        if (matched && (c->present_mask & MON_RULE_COND_PATH_EXACT)) {
+            matched = false;
+            for (size_t i = 0; i < c->exact_path_count; ++i)
+                if (!strcmp(path, c->exact_paths[i]))
+                    matched = true;
+        }
     }
     if (matched && (c->present_mask & MON_RULE_COND_COMM))
         matched = (h->flags & MON_FLAG_COMM_VALID) && comm_in(h->comm, (char (*)[MON_TASK_COMM_LEN])c->comms, c->comm_count);

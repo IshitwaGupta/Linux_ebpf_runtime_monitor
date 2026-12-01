@@ -77,6 +77,13 @@ int main(void)
     size_t original_count = rules->count;
     assert(mon_rule_set_load_file(rules, invalid_path, &error) < 0);
     assert(rules->count == original_count && error.path[0] && error.message[0]);
+    invalid = fopen(invalid_path, "w");
+    assert(invalid);
+    fputs("rules:\n  - id: EXACT_TEST\n    name: exact path\n    description: exact path\n"
+          "    event_type: FILE_OPEN\n    severity: HIGH\n    enabled: true\n"
+          "    conditions:\n      path_exact: [/etc/shadow, /etc/shadow-]\n", invalid);
+    assert(fclose(invalid) == 0);
+    assert(mon_rule_set_load_file(rules, invalid_path, &error) == 0);
     assert(unlink(invalid_path) == 0);
 
     struct mon_event_processor_config processor_config = {
@@ -152,6 +159,7 @@ int main(void)
     file.path_len = (mon_u16)strlen(file.path);
     count = evaluate_wire(engine, processor, &file, sizeof(file), matches);
     assert(contains_rule(matches, count, "FILE_001"));
+    assert(contains_rule(matches, count, "EXACT_TEST"));
 
     struct mon_cred_change_event credential = {
         .hdr = {.schema_version = MON_SCHEMA_VERSION, .event_type = MON_EVENT_CRED_CHANGE,
@@ -196,6 +204,22 @@ int main(void)
         assert(!contains_rule(matches, count, "NETWORK_002"));
         assert(!contains_rule(matches, count, "NETWORK_004"));
     }
+    file.hdr.timestamp_ns = UINT64_C(16000000000);
+    strcpy(file.path, "/etc/shadow/index");
+    file.path_len = (mon_u16)strlen(file.path);
+    count = evaluate_wire(engine, processor, &file, sizeof(file), matches);
+    assert(contains_rule(matches, count, "FILE_001") && !contains_rule(matches, count, "EXACT_TEST"));
+    ++file.hdr.timestamp_ns;
+    strcpy(file.path, "/etc/shadow-");
+    file.path_len = (mon_u16)strlen(file.path);
+    count = evaluate_wire(engine, processor, &file, sizeof(file), matches);
+    assert(!contains_rule(matches, count, "FILE_001") && contains_rule(matches, count, "EXACT_TEST"));
+    ++file.hdr.timestamp_ns;
+    file.path_len = 0;
+    file.path[0] = '\0';
+    file.hdr.flags &= ~MON_FLAG_PATH_VALID;
+    count = evaluate_wire(engine, processor, &file, sizeof(file), matches);
+    assert(!contains_rule(matches, count, "EXACT_TEST"));
     mon_rule_engine_destroy(&engine);
     mon_event_processor_destroy(processor);
     mon_rule_set_destroy(rules);

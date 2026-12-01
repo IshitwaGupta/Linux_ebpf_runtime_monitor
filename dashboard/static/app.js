@@ -120,6 +120,10 @@ function processName(process) {
   return process?.comm ?? (process?.comm_hex ? "Name bytes: " + process.comm_hex : "Unknown process");
 }
 function alertTitle(alert) {
+  if (alert.correlation_pattern) {
+    const pattern = list(state.policy?.correlation_patterns).find(item => item.id === alert.correlation_pattern);
+    return pattern?.name || alert.explanation?.split(" (" + alert.correlation_pattern + ",")[0] || alert.correlation_pattern;
+  }
   if (alert.correlation === "process_sequence") return "Exec, file and network sequence";
   if (alert.correlation === "ancestry_sequence") return "Parent–child activity sequence";
   return alert.rules?.[0]?.name || alert.rules?.[0]?.id || "Security alert";
@@ -348,9 +352,10 @@ const views = {
   async rules() {
     state.policy ??= (await api("rules")).policy;
     if (!state.policy) return empty("No loaded policy is available in this view. Start the managed monitor to inspect its effective YAML configuration.");
-    const {rules, detector, run_id} = state.policy;
+    const {rules, detector, correlation_patterns, run_id} = state.policy;
     const q = $("#q").value.trim().toLowerCase();
     const found = list(rules).filter(rule => !q || JSON.stringify(rule).toLowerCase().includes(q));
+    const patterns = list(correlation_patterns).filter(pattern => !q || JSON.stringify(pattern).toLowerCase().includes(q));
     const settings = [["Correlation window", "correlation_window_ns"], ["Alert cooldown", "alert_cooldown_ns"]]
       .map(([name, key]) => [name, (detector?.[key] / 1e9) + " s"]);
     return (detector ? metrics(severities.map((value, i) => metric(human(value) + " threshold",
@@ -359,6 +364,12 @@ const views = {
         ["Per-rule cap", number(detector.per_rule_cap) + " pts"], ["Ancestry bonus", number(detector.ancestry_bonus) + " pts"],
         ["Exec-pair deduplication", detector.deduplicate_exec_pairs ? "On" : "Off"],
         ["Process window capacity", number(detector.process_window_capacity)]])) : notice("YAML detection is disabled in the active session.")) +
+      (patterns.length ? card("Behavioral patterns", table(["Pattern", "Ordered rule tags", "Maximum window", "Bonus"],
+        patterns.map(pattern => [label(pattern.name, pattern.id), list(pattern.steps).map(step =>
+          esc(eventName(step.event_type) + " · " + list(step.tags).map(tag => tag.value).join(" or ")) +
+          (step.has_enabled_rule ? "" : ' <span class="muted">(no enabled rule)</span>')).join("<br>"),
+        number(pattern.window_ns / 1e9) + " s", "Up to " + number(pattern.bonus) + " pts"])),
+        "Rule window overrides can shorten these windows. The full network sequence takes precedence over the shorter pattern.") : "") +
       card("Loaded YAML rules", found.length ? `<div class="rule-list">${found.map(rule => card(rule.name || rule.id,
         `<div class="rule-status">${badge(rule.enabled ? "Enabled" : "Disabled", rule.enabled ? "good" : "")}${severity(rule.severity)}${badge(eventName(rule.event_type), "info")}</div>
         <p>${esc(rule.description || "No description supplied.")}</p>
@@ -446,7 +457,10 @@ async function alertDialog(row) {
   if (!$("#dlg").open || current !== dialogVersion) return;
   dialogEvents = eventRows;
   const byId = new Map(eventRows.map((event, index) => [event.r.event_id, [event, index]]));
-  const hitDescription = r.correlation === "process_sequence"
+  const hitDescription = r.correlation_pattern
+    ? (r.ancestor ? "The detector linked rule matches across a verified parent–child relationship."
+      : "The detector linked ordered rule matches for one process generation.")
+    : r.correlation === "process_sequence"
     ? "The detector linked a successful image replacement, a file-open attempt, and a connection attempt for the same process generation."
     : r.correlation === "ancestry_sequence"
       ? "The detector used a verified parent–child relationship to link execution and file activity to a later connection attempt."
@@ -464,7 +478,8 @@ async function alertDialog(row) {
     esc(factor.reason || "Score contribution"), number(factor.points) + " pts" + (factor.capped ? " · capped" : ""),
     factor.event_id != null ? "#" + esc(factor.event_id) : "—"]);
   const alertSummary = `<div class="rule-status">${severity(r.severity)}</div><p>${esc(hitDescription)}</p>` + risk(r) +
-    facts([["Alert ID", r.alert_id], ["Observed", timestamp(t)], ["Trigger record", r.trigger_event_id], ["Run ID", r.run_id]]) +
+    facts([["Alert ID", r.alert_id], ["Observed", timestamp(t)], ["Trigger record", r.trigger_event_id],
+      ...(r.correlation_pattern ? [["Pattern", r.correlation_pattern]] : []), ["Run ID", r.run_id]]) +
     `<p class="muted">${esc(alertReason(r))}</p>`;
   present(alertTitle(r), card("Finding and risk", alertSummary, "", badge("Read-only investigation", "info")) +
     processCard(r.process, r.containment_identity) +

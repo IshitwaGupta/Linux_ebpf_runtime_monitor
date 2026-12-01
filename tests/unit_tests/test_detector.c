@@ -52,18 +52,24 @@ static void feed(struct fixture *fixture, const void *wire, size_t size)
     assert(mon_detector_evaluate(fixture->detector, &snapshot, fixture->alerts, 8, &fixture->count) == 0);
 }
 
-static void execute(struct fixture *fixture, unsigned pid, mon_u64 generation, mon_u64 time,
-                    const char *path)
+static void execute_as(struct fixture *fixture, unsigned pid, mon_u64 generation, mon_u64 time,
+                       const char *path, const char *comm)
 {
     struct mon_process_exec_event wire = {
         .hdr = header(MON_EVENT_PROCESS_EXEC, sizeof(wire), pid, generation, time),
         .old_pid = pid,
     };
     wire.hdr.flags |= MON_FLAG_PATH_VALID | MON_FLAG_COMM_VALID;
-    strcpy(wire.hdr.comm, "bash");
+    strcpy(wire.hdr.comm, comm);
     strcpy(wire.filename, path);
     wire.filename_len = (mon_u16)strlen(path);
     feed(fixture, &wire, sizeof(wire));
+}
+
+static void execute(struct fixture *fixture, unsigned pid, mon_u64 generation, mon_u64 time,
+                    const char *path)
+{
+    execute_as(fixture, pid, generation, time, path, "bash");
 }
 
 static void attempt_exec(struct fixture *fixture, unsigned pid, mon_u64 generation, mon_u64 time)
@@ -250,6 +256,32 @@ static void check_exec_pair(const struct mon_rule_set *rules, const struct mon_d
     stop(&fixture);
 }
 
+static void check_tagged_sequences(const struct mon_rule_set *rules,
+                                   const struct mon_daemon_config *config)
+{
+    struct fixture fixture;
+    start(&fixture, rules, config);
+    execute(&fixture, 101, 1, 2 * SEC, "/tmp/fixture");
+    assert(!correlated(&fixture)); /* Two tags on one record cannot fill two stages. */
+    execute(&fixture, 103, 1, 3 * SEC, "/usr/bin/bash");
+    assert(!correlated(&fixture)); /* Another process cannot supply the second stage. */
+    execute(&fixture, 101, 0, 4 * SEC, "/usr/bin/bash");
+    assert(!correlated(&fixture)); /* Missing generation. */
+    execute(&fixture, 101, 5 * SEC, 6 * SEC, "/usr/bin/bash");
+    assert(!correlated(&fixture)); /* Reused process ID. */
+    execute(&fixture, 102, 1, 8 * SEC, "/usr/bin/bash");
+    assert(!correlated(&fixture));
+    execute(&fixture, 102, 1, 7 * SEC, "/tmp/fixture");
+    const struct mon_alert *alert = correlated(&fixture);
+    assert(alert && !strcmp(alert->correlation_pattern, "CORR_002"));
+    assert(alert->evidence_count == 2 && alert->evidence_ids[0] == 6 && alert->evidence_ids[1] == 5);
+    execute_as(&fixture, 102, 1, 7 * SEC + 1, "/tmp/fixture", "fixture");
+    assert(!correlated(&fixture)); /* The terminal observation already produced a finding. */
+    execute(&fixture, 102, 1, 40 * SEC, "/usr/bin/bash");
+    assert(!correlated(&fixture)); /* The effective window is thirty seconds. */
+    stop(&fixture);
+}
+
 int main(void)
 {
     struct mon_daemon_config config = mon_daemon_config_defaults("test-object");
@@ -275,6 +307,7 @@ int main(void)
         if (!strcmp(rules->rules[i].id, "PROCESS_001"))
             rules->rules[i].weight = 0;
     check_sequences(rules, &config);
+    check_tagged_sequences(rules, &config);
     /* The same-event shell match is deliberately not credited a second time. */
     for (size_t i = 0; i < rules->count; ++i)
         if (!strcmp(rules->rules[i].id, "PROCESS_001"))

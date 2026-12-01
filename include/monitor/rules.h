@@ -42,6 +42,7 @@ enum mon_rule_condition_flag {
     MON_RULE_COND_PARENT_PATH_PREFIX = 1u << 6,
     MON_RULE_COND_TARGET_UID         = 1u << 7,
     MON_RULE_COND_NET_RATE           = 1u << 8,
+    MON_RULE_COND_PATH_EXACT         = 1u << 9,
 };
 
 /* Network-order IPv4/IPv6 address or CIDR match target. */
@@ -58,6 +59,9 @@ struct mon_rule_conditions {
 
     char path_prefixes[MON_RULE_MAX_VALUES][MON_MAX_PATH_LEN];
     size_t path_prefix_count;
+
+    char exact_paths[MON_RULE_MAX_VALUES][MON_MAX_PATH_LEN];
+    size_t exact_path_count;
 
     char comms[MON_RULE_MAX_VALUES][MON_TASK_COMM_LEN];
     size_t comm_count;

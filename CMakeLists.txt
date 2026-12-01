@@ -273,4 +273,7 @@ if(BUILD_TESTING)
     add_test(NAME correlated_alert_pipeline COMMAND Python3::Interpreter -B
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_correlated_detection.py"
              $<TARGET_FILE:test_live_detection> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
+    add_test(NAME japtej_detection_patterns COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_detection_patterns.py"
+             $<TARGET_FILE:test_live_detection> "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
 endif()

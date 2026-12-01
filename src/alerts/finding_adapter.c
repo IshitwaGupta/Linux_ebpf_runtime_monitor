@@ -121,6 +121,9 @@ int mon_finding_to_alert_details(struct mon_alert_details *out, const struct mon
     }
     int result = copy_process(&details.process, &finding->process, finding->process_generation_unknown);
     if (!result)
+        result = copy_text(details.correlation_pattern, sizeof(details.correlation_pattern),
+                           finding->correlation_pattern, sizeof(finding->correlation_pattern));
+    if (!result)
         result = copy_text(details.explanation, sizeof(details.explanation), finding->assessment.summary,
                            sizeof(finding->assessment.summary));
     for (size_t i = 0; !result && i < finding->assessment.factor_count; ++i) {

@@ -13,6 +13,53 @@
 #define HIT_CAPACITY 24
 #define HITS_PER_RULE 4
 #define EXEC_PAIR_NS UINT64_C(1000000000)
+#define PATTERN_WINDOW_NS UINT64_C(60000000000)
+
+enum correlation_stage {
+    TEMP_EXEC, SHELL_EXEC, SENSITIVE_FILE, CREDENTIALS, NETWORK, TAGGED_STAGE_COUNT,
+};
+
+enum pattern_index {
+    STAGED_NETWORK, TEMP_SHELL, SENSITIVE_CREDENTIAL, SENSITIVE_NETWORK,
+};
+
+static const struct mon_correlation_pattern patterns[] = {
+    [STAGED_NETWORK] = {
+     "CORR_001", "Temporary execution, sensitive file and network attempt", PATTERN_WINDOW_NS, 30, 3,
+     {{MON_EVENT_PROCESS_EXEC, {"exec-from-temp"}}, {MON_EVENT_FILE_OPEN, {"sensitive-data"}},
+      {MON_EVENT_NET_CONNECT, {"unusual-endpoint", "local-connection"}}}},
+    [TEMP_SHELL] = {
+     "CORR_002", "Temporary execution followed by shell execution", PATTERN_WINDOW_NS, 20, 2,
+     {{MON_EVENT_PROCESS_EXEC, {"exec-from-temp"}}, {MON_EVENT_PROCESS_EXEC, {"shell"}}}},
+    [SENSITIVE_CREDENTIAL] = {
+     "CORR_003", "Sensitive file access followed by a credential request", PATTERN_WINDOW_NS, 25, 2,
+     {{MON_EVENT_FILE_OPEN, {"sensitive-data"}}, {MON_EVENT_CRED_CHANGE, {"credentials"}}}},
+    [SENSITIVE_NETWORK] = {
+     "CORR_004", "Sensitive file access followed by a network attempt", PATTERN_WINDOW_NS, 25, 2,
+     {{MON_EVENT_FILE_OPEN, {"sensitive-data"}},
+      {MON_EVENT_NET_CONNECT, {"unusual-endpoint", "local-connection"}}}},
+};
+
+static const struct mon_correlation_pattern generic_network = {
+    .step_count = 3,
+    .steps = {{MON_EVENT_PROCESS_EXEC, {NULL}}, {MON_EVENT_FILE_OPEN, {NULL}},
+              {MON_EVENT_NET_CONNECT, {NULL}}},
+};
+
+static const struct mon_correlation_step *const tagged_stages[] = {
+    [TEMP_EXEC] = &patterns[STAGED_NETWORK].steps[0],
+    [SHELL_EXEC] = &patterns[TEMP_SHELL].steps[1],
+    [SENSITIVE_FILE] = &patterns[STAGED_NETWORK].steps[1],
+    [CREDENTIALS] = &patterns[SENSITIVE_CREDENTIAL].steps[1],
+    [NETWORK] = &patterns[STAGED_NETWORK].steps[2],
+};
+
+const struct mon_correlation_pattern *mon_detector_patterns(size_t *count)
+{
+    if (count)
+        *count = sizeof(patterns) / sizeof(patterns[0]);
+    return patterns;
+}
 
 struct process_key {
     mon_u64 start_ns;
@@ -22,7 +69,9 @@ struct process_key {
 
 struct rule_hit {
     const struct mon_rule *rule;
+    const struct mon_rule *tagged[TAGGED_STAGE_COUNT];
     mon_event_id id;
+    bool correlated;
     mon_u64 timestamp;
     enum mon_event_type type;
     mon_u32 tid;
@@ -34,6 +83,12 @@ struct rule_emission {
     mon_u64 at;
 };
 
+struct correlation_emission {
+    mon_u64 at;
+    enum mon_severity severity;
+    bool emitted;
+};
+
 struct process_window {
     struct process_key key;
     UT_hash_handle hh;
@@ -41,9 +96,7 @@ struct process_window {
     size_t hit_count;
     struct rule_emission emitted[HIT_CAPACITY];
     mon_u64 last_seen;
-    mon_u64 correlation_at;
-    enum mon_severity correlation_severity;
-    bool correlation_emitted;
+    struct correlation_emission correlations[MON_EVENT_TYPE_MAX];
 };
 
 struct mon_detector {
@@ -223,10 +276,41 @@ static void deduplicate_exec(struct mon_detector *detector, struct process_windo
     }
 }
 
-static void record_hit(struct process_window *window, const struct mon_enriched_event *event,
-                       const struct mon_rule *rule)
+static bool stronger(const struct mon_detector *detector, const struct mon_rule *rule,
+                     const struct mon_rule *current)
+{
+    return !current || rule_points(detector, rule) > rule_points(detector, current) ||
+           (rule_points(detector, rule) == rule_points(detector, current) &&
+            rule->severity > current->severity);
+}
+
+bool mon_correlation_step_matches_rule(const struct mon_correlation_step *stage,
+                                        const struct mon_rule *rule)
+{
+    if (rule->event_type != stage->event_type)
+        return false;
+    for (size_t i = 0; i < rule->tag_count; ++i)
+        for (size_t tag = 0; tag < 2 && stage->tags[tag]; ++tag)
+            if (!strcmp(rule->tags[i], stage->tags[tag]))
+                return true;
+    return false;
+}
+
+static void record_hit(const struct mon_detector *detector, struct process_window *window,
+                       const struct mon_enriched_event *event, size_t matched)
 {
     const struct mon_event_header *header = &event->event.header;
+    const struct mon_rule *rule = NULL;
+    const struct mon_rule *tagged[TAGGED_STAGE_COUNT] = {0};
+    for (size_t i = 0; i < matched; ++i) {
+        const struct mon_rule *match = detector->matches[i];
+        if (stronger(detector, match, rule))
+            rule = match;
+        for (size_t stage = 0; stage < TAGGED_STAGE_COUNT; ++stage)
+            if (mon_correlation_step_matches_rule(tagged_stages[stage], match) &&
+                stronger(detector, match, tagged[stage]))
+                tagged[stage] = match;
+    }
     size_t slot = window->hit_count;
     size_t same_rule = 0, oldest_same = 0;
     for (size_t i = 0; i < window->hit_count; ++i) {
@@ -256,13 +340,14 @@ static void record_hit(struct process_window *window, const struct mon_enriched_
         .rule = rule, .id = event->id, .timestamp = header->timestamp_ns,
         .type = header->event_type, .tid = header->tid,
     };
+    memcpy(window->hits[slot].tagged, tagged, sizeof(tagged));
     if (header->event_type == MON_EVENT_PROCESS_EXEC_ATTEMPT)
         snprintf(window->hits[slot].exec_path, sizeof(window->hits[slot].exec_path),
                  "%s", exec_path(&event->event));
 }
 
 static void credit(struct mon_detector const *detector, struct mon_risk_assessment *score,
-                   const struct rule_hit *hit)
+                   const struct rule_hit *hit, mon_u32 ceiling)
 {
     if (score->factor_count == MON_DETECTOR_MAX_FACTORS)
         return;
@@ -271,7 +356,7 @@ static void credit(struct mon_detector const *detector, struct mon_risk_assessme
             return;
     struct mon_score_factor *factor = &score->factors[score->factor_count++];
     mon_u32 weight = rule_points(detector, hit->rule);
-    mon_u32 remaining = UINT32_MAX - score->total_score;
+    mon_u32 remaining = ceiling - score->total_score;
     factor->event_id = hit->id;
     factor->points = weight > remaining ? remaining : weight;
     factor->capped = factor->points != (hit->rule->weight ? hit->rule->weight : default_points[hit->rule->severity]);
@@ -297,7 +382,7 @@ static void window_score(const struct mon_detector *detector, const struct proce
         if (newest == window->hit_count)
             break;
         used[newest] = true;
-        credit(detector, score, &window->hits[newest]);
+        credit(detector, score, &window->hits[newest], UINT32_MAX);
     }
     score->severity = mon_severity_for_score(&detector->config, score->total_score);
 }
@@ -328,49 +413,101 @@ static bool before(const struct rule_hit *a, const struct rule_hit *b)
     return a->timestamp < b->timestamp || (a->timestamp == b->timestamp && a->id < b->id);
 }
 
-static mon_u64 hit_window(const struct mon_detector *detector, const struct rule_hit *hit)
+static mon_u64 rule_window(const struct mon_detector *detector, const struct mon_rule *rule)
 {
-    mon_u64 configured = hit->rule->correlation_window_ns;
+    mon_u64 configured = rule->correlation_window_ns;
     return configured && configured < detector->config.correlation_window_ns ?
            configured : detector->config.correlation_window_ns;
 }
 
 struct sequence {
-    const struct rule_hit *exec;
-    const struct rule_hit *file;
-    const struct rule_hit *net;
+    const struct mon_correlation_pattern *pattern;
+    const struct rule_hit *hits[MON_CORRELATION_MAX_STEPS];
+    const struct mon_rule *rules[MON_CORRELATION_MAX_STEPS];
+    struct mon_process_id ancestor;
 };
 
-static bool find_sequence(const struct mon_detector *detector, const struct process_window *source,
-                          const struct rule_hit *net, mon_u64 before_child, struct sequence *out)
+static const struct mon_rule *stage_rule(const struct rule_hit *hit,
+                                         const struct mon_correlation_step *step)
 {
-    const struct rule_hit *best_file = NULL, *best_exec = NULL;
-    for (size_t f = 0; f < source->hit_count; ++f) {
-        const struct rule_hit *file = &source->hits[f];
-        if (file->type != MON_EVENT_FILE_OPEN || file->timestamp >= net->timestamp ||
-            (before_child && file->timestamp >= before_child) ||
-            !within(file->timestamp, net->timestamp, hit_window(detector, file)) ||
-            (best_file && !before(best_file, file)))
+    if (hit->type != step->event_type)
+        return NULL;
+    if (!step->tags[0])
+        return hit->rule;
+    for (size_t i = 0; i < TAGGED_STAGE_COUNT; ++i)
+        if (!strcmp(tagged_stages[i]->tags[0], step->tags[0]))
+            return hit->tagged[i];
+    return NULL;
+}
+
+/* Search backward from the terminal observation. Keep the newest valid
+ * prefix for each terminal while requiring strictly increasing capture time. */
+static bool find_prefix(const struct mon_detector *detector, const struct process_window *source,
+                        struct sequence *seq, size_t step, mon_u64 before_child,
+                        mon_event_id trigger, bool includes_trigger, bool anchored)
+{
+    size_t last = seq->pattern->step_count - 1;
+    mon_u64 end = seq->hits[last]->timestamp;
+    const struct rule_hit *best = NULL;
+    for (size_t i = 0; i < source->hit_count; ++i) {
+        const struct rule_hit *hit = &source->hits[i];
+        if (hit->timestamp >= seq->hits[step + 1]->timestamp ||
+            (before_child && hit->timestamp >= before_child) ||
+            (best && !before(best, hit)) ||
+            (seq->pattern->window_ns && !within(hit->timestamp, end, seq->pattern->window_ns)))
             continue;
-        for (size_t e = 0; e < source->hit_count; ++e) {
-            const struct rule_hit *exec = &source->hits[e];
-            if (exec->type != MON_EVENT_PROCESS_EXEC || exec->timestamp >= file->timestamp ||
-                !within(exec->timestamp, net->timestamp, hit_window(detector, exec)) ||
-                !within(exec->timestamp, net->timestamp, hit_window(detector, net)))
-                continue;
-            enum mon_severity anchor = detector->config.correlation_min_rule_severity;
-            if (exec->rule->severity < anchor && file->rule->severity < anchor && net->rule->severity < anchor)
-                continue;
-            if (file != best_file || before(best_exec, exec)) {
-                best_file = file;
-                best_exec = exec;
+        const struct mon_rule *rule = stage_rule(hit, &seq->pattern->steps[step]);
+        if (!rule || !within(hit->timestamp, end, rule_window(detector, rule)) ||
+            (!step && !within(hit->timestamp, end, rule_window(detector, seq->rules[last]))))
+            continue;
+        bool contains = includes_trigger || hit->id == trigger;
+        bool anchor = anchored || rule->severity >= detector->config.correlation_min_rule_severity;
+        struct sequence candidate = *seq;
+        candidate.hits[step] = hit;
+        candidate.rules[step] = rule;
+        if (step ? find_prefix(detector, source, &candidate, step - 1, before_child, trigger,
+                               contains, anchor) : contains && anchor) {
+            *seq = candidate;
+            best = hit;
+        }
+    }
+    return best != NULL;
+}
+
+static bool find_sequence(const struct mon_detector *detector, const struct process_window *window,
+                          const struct mon_enriched_event *event,
+                          const struct mon_correlation_pattern *pattern, struct sequence *out)
+{
+    const struct mon_event_header *header = &event->event.header;
+    const struct mon_process_snapshot *subject = &event->process.subject;
+    size_t last = pattern->step_count - 1;
+    for (size_t i = 0; i < window->hit_count; ++i) {
+        const struct rule_hit *terminal = &window->hits[i];
+        if (terminal->correlated ||
+            !within(terminal->timestamp, detector->watermark, detector->config.correlation_window_ns) ||
+            (out->hits[last] && !before(out->hits[last], terminal)))
+            continue;
+        const struct mon_rule *rule = stage_rule(terminal, &pattern->steps[last]);
+        if (!rule)
+            continue;
+        struct sequence candidate = {.pattern = pattern};
+        candidate.hits[last] = terminal;
+        candidate.rules[last] = rule;
+        bool triggered = terminal->id == event->id;
+        bool anchor = rule->severity >= detector->config.correlation_min_rule_severity;
+        if (find_prefix(detector, window, &candidate, last - 1, 0, event->id, triggered, anchor)) {
+            *out = candidate;
+        } else if (triggered && subject->parent_from_fork && subject->parent.tgid &&
+                   subject->parent.start_ns && subject->parent.start_ns < header->start_time_ns) {
+            const struct process_window *parent = find_window(detector, subject->parent);
+            if (parent && find_prefix(detector, parent, &candidate, last - 1, header->start_time_ns,
+                                      event->id, true, anchor)) {
+                candidate.ancestor = subject->parent;
+                *out = candidate;
             }
         }
     }
-    if (!best_file)
-        return false;
-    *out = (struct sequence){best_exec, best_file, net};
-    return true;
+    return out->pattern != NULL;
 }
 
 static void fill_subject(struct mon_alert *alert, const struct mon_enriched_event *event, bool known)
@@ -399,68 +536,71 @@ static void add_evidence(struct mon_alert *alert, mon_event_id id, enum mon_even
     }
 }
 
-static bool build_correlation(struct mon_detector *detector, struct process_window *window,
-                              const struct mon_enriched_event *event, struct mon_alert *alert)
+static void add_bonus(struct mon_risk_assessment *score, mon_event_id id, mon_u32 points,
+                      mon_u32 ceiling, const char *reason)
 {
-    const struct mon_event_header *header = &event->event.header;
-    struct sequence seq = {0};
-    bool ancestry = false;
-    for (size_t i = 0; i < window->hit_count; ++i) {
-        const struct rule_hit *net = &window->hits[i];
-        if (net->type != MON_EVENT_NET_CONNECT ||
-            !within(net->timestamp, detector->watermark, detector->config.correlation_window_ns) ||
-            (seq.net && !before(seq.net, net)))
-            continue;
-        struct sequence candidate;
-        if (find_sequence(detector, window, net, 0, &candidate) &&
-            (net->id == event->id || candidate.exec->id == event->id || candidate.file->id == event->id)) {
-            seq = candidate;
-            ancestry = false;
-        } else if (net->id == event->id && event->process.subject.parent_from_fork &&
-                   event->process.subject.parent.tgid &&
-                   event->process.subject.parent.start_ns &&
-                   event->process.subject.parent.start_ns < header->start_time_ns) {
-            const struct process_window *parent = find_window(detector, event->process.subject.parent);
-            if (parent && find_sequence(detector, parent, net, header->start_time_ns, &candidate)) {
-                seq = candidate;
-                ancestry = true;
-            }
-        }
-    }
-    if (!seq.net)
-        return false;
-    *alert = (struct mon_alert){.correlation = ancestry ? MON_CORR_ANCESTRY_CHAIN : MON_CORR_PROCESS_BURST};
+    if (!points || score->factor_count == MON_DETECTOR_MAX_FACTORS)
+        return;
+    mon_u32 remaining = score->total_score < ceiling ? ceiling - score->total_score : 0;
+    struct mon_score_factor *factor = &score->factors[score->factor_count++];
+    factor->event_id = id;
+    factor->points = points > remaining ? remaining : points;
+    factor->capped = factor->points != points;
+    snprintf(factor->reason, sizeof(factor->reason), "%s", reason);
+    score->total_score += factor->points;
+}
+
+static void build_correlation(const struct mon_detector *detector, const struct process_window *window,
+                              const struct mon_enriched_event *event, const struct sequence *seq,
+                              struct mon_alert *alert)
+{
+    const struct mon_correlation_pattern *pattern = seq->pattern;
+    const struct rule_hit *terminal = seq->hits[pattern->step_count - 1];
+    bool ancestry = seq->ancestor.tgid != 0;
+    *alert = (struct mon_alert){.correlation = ancestry ? MON_CORR_ANCESTRY_CHAIN : MON_CORR_PROCESS_BURST,
+                                .ancestor = seq->ancestor};
     fill_subject(alert, event, true);
+    mon_u32 ceiling = UINT32_MAX;
+    if (pattern->id)
+        ceiling = detector->config.threshold_critical > 100 ? detector->config.threshold_critical : 100;
+    for (size_t i = 0; i < pattern->step_count; ++i) {
+        struct rule_hit hit = *seq->hits[i];
+        hit.rule = seq->rules[i];
+        credit(detector, &alert->assessment, &hit, ceiling);
+        add_evidence(alert, hit.id, hit.type);
+    }
     if (ancestry)
-        alert->ancestor = event->process.subject.parent;
-    const struct rule_hit *stages[] = {seq.exec, seq.file, seq.net};
-    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
-        credit(detector, &alert->assessment, stages[i]);
-        add_evidence(alert, stages[i]->id, stages[i]->type);
+        add_bonus(&alert->assessment, terminal->id, detector->config.ancestry_bonus, ceiling,
+                  "Verified parent generation and pre-fork activity");
+    if (pattern->id) {
+        bool seen[MON_EVENT_TYPE_MAX] = {false};
+        unsigned categories = 0;
+        for (size_t i = 0; i < pattern->step_count; ++i) {
+            enum mon_event_type type = seq->hits[i]->type;
+            categories += !seen[type];
+            seen[type] = true;
+        }
+        add_bonus(&alert->assessment, terminal->id, 5 * (categories - 1), ceiling,
+                  "Sequence spans multiple telemetry categories");
+        add_bonus(&alert->assessment, terminal->id, pattern->bonus, ceiling, pattern->name);
+        strcpy(alert->correlation_pattern, pattern->id);
+        snprintf(alert->assessment.summary, sizeof(alert->assessment.summary), "%s (%s, %s)",
+                 pattern->name, pattern->id, ancestry ? "verified parent-child" : "same process");
+    } else {
+        /* Score history at the connection timestamp, excluding later activity. */
+        window_score(detector, window, terminal->timestamp, &alert->assessment);
+        for (size_t i = 0; i < alert->assessment.factor_count; ++i)
+            for (size_t j = 0; j < window->hit_count; ++j)
+                if (window->hits[j].id == alert->assessment.factors[i].event_id)
+                    add_evidence(alert, window->hits[j].id, window->hits[j].type);
+        snprintf(alert->assessment.summary, sizeof(alert->assessment.summary),
+                 "%.22s: exec %s, file attempt %s, connect attempt %s",
+                 ancestry ? "Parent-child sequence" : "Same-process sequence",
+                 seq->rules[0]->id, seq->rules[1]->id, seq->rules[2]->id);
     }
-    if (ancestry && detector->config.ancestry_bonus) {
-        struct mon_score_factor *factor = &alert->assessment.factors[alert->assessment.factor_count++];
-        mon_u32 remaining = UINT32_MAX - alert->assessment.total_score;
-        factor->event_id = seq.net->id;
-        factor->points = detector->config.ancestry_bonus > remaining ? remaining : detector->config.ancestry_bonus;
-        factor->capped = factor->points != detector->config.ancestry_bonus;
-        strcpy(factor->reason, "Verified parent generation and pre-fork activity");
-        alert->assessment.total_score += factor->points;
-    }
-    /* Score the retained process history as of the connection, so late
-     * evidence cannot give credit to events that happened after it. */
-    window_score(detector, window, seq.net->timestamp, &alert->assessment);
-    for (size_t i = 0; i < alert->assessment.factor_count; ++i)
-        for (size_t j = 0; j < window->hit_count; ++j)
-            if (window->hits[j].id == alert->assessment.factors[i].event_id)
-                add_evidence(alert, window->hits[j].id, window->hits[j].type);
     alert->risk_score = alert->assessment.total_score;
-    alert->severity = alert->assessment.severity;
-    snprintf(alert->assessment.summary, sizeof(alert->assessment.summary),
-             "%.22s: exec %s, file attempt %s, connect attempt %s",
-             ancestry ? "Parent-child sequence" : "Same-process sequence",
-             seq.exec->rule->id, seq.file->rule->id, seq.net->rule->id);
-    return true;
+    alert->severity = alert->assessment.severity =
+        mon_severity_for_score(&detector->config, alert->risk_score);
 }
 
 static bool cooled_down(mon_u64 previous, mon_u64 now, mon_u64 duration)
@@ -529,22 +669,35 @@ int mon_detector_evaluate(struct mon_detector *detector, const struct mon_enrich
             return -ENOMEM;
         if (header->timestamp_ns > window->last_seen)
             window->last_seen = header->timestamp_ns;
-        const struct mon_rule *strongest = detector->matches[0];
-        for (size_t i = 1; i < matched; ++i)
-            if (rule_points(detector, detector->matches[i]) > rule_points(detector, strongest) ||
-                (rule_points(detector, detector->matches[i]) == rule_points(detector, strongest) &&
-                 detector->matches[i]->severity > strongest->severity))
-                strongest = detector->matches[i];
         deduplicate_exec(detector, window, event);
-        record_hit(window, event, strongest);
-        if (build_correlation(detector, window, event, &alert)) {
-            if (window->correlation_emitted && alert.severity <= window->correlation_severity &&
-                !cooled_down(window->correlation_at, detector->watermark, detector->config.alert_cooldown_ns)) {
+        record_hit(detector, window, event, matched);
+        /* Prefer a full network chain to its sensitive-file/network subset. */
+        const struct mon_correlation_pattern *const priority[] = {
+            &patterns[STAGED_NETWORK], &generic_network, &patterns[SENSITIVE_NETWORK],
+            &patterns[TEMP_SHELL], &patterns[SENSITIVE_CREDENTIAL],
+        };
+        struct sequence seq = {0};
+        for (size_t i = 0; i < sizeof(priority) / sizeof(priority[0]); ++i) {
+            const struct mon_correlation_pattern *pattern = priority[i];
+            for (size_t step = 0; step < pattern->step_count; ++step) {
+                if (header->event_type == pattern->steps[step].event_type) {
+                    find_sequence(detector, window, event, pattern, &seq);
+                    break;
+                }
+            }
+            if (seq.pattern)
+                break;
+        }
+        if (seq.pattern) {
+            const struct rule_hit *terminal = seq.hits[seq.pattern->step_count - 1];
+            struct correlation_emission *entry = &window->correlations[terminal->type];
+            build_correlation(detector, window, event, &seq, &alert);
+            if (entry->emitted && alert.severity <= entry->severity &&
+                !cooled_down(entry->at, detector->watermark, detector->config.alert_cooldown_ns)) {
                 ++detector->stats.alerts_suppressed;
             } else if (emit(detector, alerts, alert_capacity, &count, &alert)) {
-                window->correlation_emitted = true;
-                window->correlation_at = detector->watermark;
-                window->correlation_severity = alert.severity;
+                window->hits[terminal - window->hits].correlated = true;
+                *entry = (struct correlation_emission){detector->watermark, alert.severity, true};
                 if (alert.correlation == MON_CORR_ANCESTRY_CHAIN)
                     ++detector->stats.ancestry_correlations;
             }
@@ -561,7 +714,7 @@ int mon_detector_evaluate(struct mon_detector *detector, const struct mon_enrich
         alert = (struct mon_alert){0};
         fill_subject(&alert, event, known);
         struct rule_hit hit = {.rule = rule, .id = event->id};
-        credit(detector, &alert.assessment, &hit);
+        credit(detector, &alert.assessment, &hit, UINT32_MAX);
         alert.risk_score = alert.assessment.total_score;
         alert.severity = alert.assessment.severity =
             mon_severity_for_score(&detector->config, alert.risk_score);

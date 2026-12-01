@@ -70,6 +70,7 @@ struct mon_alert_details {
     char explanation[512];
     mon_event_id trigger_event_id;
     enum mon_correlation_kind correlation;
+    char correlation_pattern[MON_CORRELATION_ID_MAX];
     struct mon_process_id ancestor;
     size_t score_factor_count;
     struct mon_score_factor score_factors[MON_DETECTOR_MAX_FACTORS];
