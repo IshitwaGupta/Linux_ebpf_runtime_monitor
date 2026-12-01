@@ -1,4 +1,6 @@
-# Native Ubuntu prototype demo
+# Legacy fixed-profile regression
+
+Use the [final demo guide](DEMO_GUIDE.md) for the normal YAML detector, unified dashboard, correlation, and approved controls. This page preserves the older deterministic three-alert fixture.
 
 The profile is opt-in. It matches exactly a successful image replacement for `exec-fixture`, an open attempt for `file-fixture`, and an IPv4 connect attempt to `127.0.0.1:4444`. The two paths are resolved under the selected demo directory. Each finding is labeled `LOW` with a fixed demo score. This profile is isolated from the general YAML rules unless `--rules-dir` is also passed, so the existing three-alert regression remains deterministic. The daemon's normal path loads YAML rules and evaluates events live.
 
@@ -27,6 +29,6 @@ sudo python3 tests/integration_tests/check_prototype_demo.py "$demo/logs"
 
 The verifier expects `DEMO_EXEC`, `DEMO_FILE`, and `DEMO_CONNECT`, and joins each alert to its persisted event by run ID and event ID. File and connect alerts report attempts with unknown outcome. The workload reads a synthetic file and connects to a listener it bound locally. It exits with an error if the port is already in use.
 
-For foreground operation, omit `--background`, run the fixture from another terminal using the same directory, and stop with Ctrl+C. `--log-dir` enables JSONL without the demo profile. The directory must exist, be owner-only, and belong to the daemon's effective user. Each stream is capped at 16 MiB. Stop the daemon before [manual rotation](logging.md#rotation-and-retention).
+For foreground operation, omit `--background`, run the fixture from another terminal using the same directory, and stop with Ctrl+C. `--log-dir` enables JSONL without the demo profile. The directory must exist, be owner-only, and belong to the daemon's effective user. The active event stream rotates at 16 MiB. Alerts have a separate 16 MiB cap and manual retention. [Logging policy](logging.md#rotation-and-retention)
 
-The previously recorded native prototype build passed 19 offline tests in default and Release configurations. The current YAML detector also has offline rule and end-to-end persistence tests; see the latest run results in the work handoff. Live rule-driven BPF attachment should be verified on the native Ubuntu laptop with administrator approval. Network syscall outcomes remain unknown because the existing hook observes syscall entry only.
+The [final verification report](TEST_RESULTS.md) records current regression and native YAML results. Network syscall outcomes remain unknown because the existing hook observes syscall entry only.

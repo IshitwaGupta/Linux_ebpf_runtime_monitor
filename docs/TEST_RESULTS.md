@@ -1,0 +1,76 @@
+# Final verification and preliminary benchmark
+
+Functional evidence combines the native verification reported by the operator, aggregate counters from two local prototype harness captures, and automated regressions reproduced for this documentation update. Raw telemetry and session credentials are excluded from Git.
+
+## Verified environment
+
+The documented native Linux host is x86-64 Ubuntu 26.04 LTS, kernel `7.0.0-44-generic`. The recorded toolchain includes GCC 15.2.0, Clang/LLVM 21.1.8, bpftool 7.7.0, CMake 4.2.3, libbpf 1.6.3, json-c 0.18, and libyaml 0.2.5. The preliminary benchmark hardware was an Intel Core i5-1334U with 12 logical CPUs and 14 GiB usable RAM. [Setup and tool selection](setup.md)
+
+## Automated checks
+
+| Build | Result |
+| --- | --- |
+| Default | 31/31 CTest cases passed |
+| Release | 31/31 CTest cases passed |
+
+The suite covers the wire ABI and decoder, BPF object layout and loader failure injection, process tracking, YAML evaluation, scoring and correlation, logging and rollover, CLI behavior, dashboard authentication and journal views, containment on disposable processes, and sandbox admission and fail-closed behavior. The `live_yaml_detection` CTest uses a fixture. Native kernel attachment and sandbox profiles use the separate procedures below.
+
+```bash
+cmake -S . -B build/final-default
+cmake --build build/final-default --parallel 4
+ctest --test-dir build/final-default --output-on-failure
+
+cmake -S . -B build/final-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/final-release --parallel 4
+ctest --test-dir build/final-release --output-on-failure
+```
+
+Valgrind Memcheck 3.26.0 was run during this compliance check against the default-build `test_detector` and `test_process_tracker`. Both reported zero errors and zero bytes in use at exit. This measures the two deterministic fixtures. Full live-daemon profiling and peak heap measurement remain open.
+
+```bash
+for fixture in test_detector test_process_tracker; do
+  valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all \
+    --error-exitcode=99 "build/final-default/$fixture"
+done
+```
+
+## Native functional results
+
+| Check | Reported observation |
+| --- | --- |
+| BPF attachment and telemetry | All 13 hooks attached. Seven record types observed: `PROCESS_EXEC_ATTEMPT`, `PROCESS_EXEC`, `PROCESS_FORK`, `PROCESS_EXIT`, `FILE_OPEN`, `NETWORK_CONNECT`, and `CREDENTIAL_CHANGE`. |
+| Correlation and persistence | The controlled exec → file open → loopback connect sequence produced a persisted CRITICAL alert with score 85 and linked evidence, visible in the dashboard. The file and connect records described attempts. |
+| Containment | Explicit administrator approval quarantined and released a disposable process. The recorded stop and continue were checked against process observations. |
+| Network policy | An explicitly approved destination restriction blocked the test connection. Removing the rule restored connectivity. |
+| Sandbox | The native isolation checks, CPU profile, and wall-clock timeout profile all passed. |
+| Dashboard | All eight tabs worked: Overview, Events, Alerts, Processes, File activity, Network, Quarantine, and Sandbox. |
+| Persistence and lifecycle | The active event log rolled over automatically at the 16 MiB threshold. The unified session started and shut down successfully. |
+
+[Native reproduction commands](DEMO_GUIDE.md) · [Integration harness and earlier smoke runs](../tests/integration_tests/README.md)
+
+### Observed counters
+
+Two locally retained harness summaries each reported 13 hooks and seven populated event families. The table contains aggregate diagnostics only. Record totals include concurrent system traffic.
+
+| Counter | Capture A | Capture B |
+| --- | ---: | ---: |
+| Kernel submissions | 9,094 | 9,155 |
+| Collector records / emitted | 9,094 / 9,094 | 9,155 / 9,155 |
+| Ring reservation drops | 0 | 0 |
+| Malformed records | 0 | 0 |
+| Collector output errors | 0 | 0 |
+| Exec/file metadata read failures | 42 | 37 |
+| Unsupported network records | 157 | 162 |
+
+The zero-drop counts apply to these captures. Metadata read failures limit available fields, and unsupported observations are outside the emitted network records. A known expected-event denominator and loss under sustained pressure remain unmeasured. The earlier [process tracker smoke](../tests/integration_tests/README.md#milestone-3-verified-run) preserves the targeted fixture assertions and their scope.
+
+## Preliminary timing and resource use
+
+| Condition | Trial 1 | Trial 2 | Trial 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline, monitor off | 4.75 s | 4.34 s | 4.75 s | 4.75 s |
+| Monitored | 4.42 s | 4.25 s | 4.29 s | 4.29 s |
+
+Daemon lifetime-average CPU usage was **0.3%**. Reported daemon RSS was **18,572 KiB**. No workload slowdown was observed in these preliminary trials. Three timings per condition and the available measurement details are insufficient to establish a performance improvement or an overhead bound.
+
+The supplied results omit the exact workload command and input size, trial order, background load, measurement interval and RSS sampling method. Keep these timings separate from the native functional harness. A reproducible evaluation still requires a recorded workload and inputs, repeated monitor-off and monitor-on trials across idle, normal and stress conditions, per-stage event loss, labeled detection precision/recall, and event-to-receipt and receipt-to-alert latency.

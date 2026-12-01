@@ -8,8 +8,8 @@ Run `bin/monitor help` from a native Ubuntu checkout. The CLI uses the existing 
 | `monitor start [OPTIONS]` | Runs the daemon in the foreground with its exit status and output. Use Ctrl+C to stop it. |
 | `monitor start --background [OPTIONS]` | Starts a transient systemd service dedicated to this checkout. Use the service journal for daemon output. |
 | `monitor start --dashboard --log-dir DIR [--background] [--dashboard-port PORT]` | Runs live capture, private persistence and the loopback dashboard as one session. |
-| `monitor status` | Lists both configured log paths and reports the managed background service's state and PID. |
-| `monitor stop` | Requests a graceful stop of the verified background service through systemd. |
+| `monitor status [--log-dir DIR]` | Lists recorded log paths and reports the managed background service's state and PID. |
+| `monitor stop [--log-dir DIR]` | Requests a graceful stop of the verified background service through systemd. |
 | `monitor events [--file PATH] [--follow]` | Reads the event JSONL file. Follow mode displays the last 10 lines and follows the filename across rotation. |
 | `monitor alerts [--file PATH] [--follow]` | Reads the alert JSONL file with the same options. |
 | `monitor network [--pid TGID] [--destination IP] [--port PORT] [--family IPv4\|IPv6] [--json] [--file PATH]` | Filters persisted connection attempts by process and endpoint. |
@@ -46,7 +46,7 @@ sudo bin/monitor start --background --dashboard --log-dir "$PWD/logs/live"
 sudo cat "$PWD/logs/live/dashboard-token"
 ```
 
-Open `http://127.0.0.1:8765` and sign in as `monitor` with the printed password. Both programs must be ready before managed startup succeeds. The browser refreshes every five seconds by default and reads the daemon's actual event and alert files. The dashboard runs as the user who invoked sudo, with read-only descriptors for those two private files.
+Open `http://127.0.0.1:8765` and sign in as `monitor` with the printed password. Both programs must be ready before managed startup succeeds. The browser refreshes every five seconds by default. The dashboard runs as the user who invoked sudo, with read-only descriptors for the private event and alert logs and the containment and sandbox journals. [Full demonstration](DEMO_GUIDE.md)
 
 ```bash
 sudo bin/monitor status --log-dir "$PWD/logs/live"

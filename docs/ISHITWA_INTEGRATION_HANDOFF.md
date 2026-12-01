@@ -1,5 +1,7 @@
 # Ishitwa’s Version 1 integration handoff
 
+This handoff records the earlier interface milestone. See the [final test results](TEST_RESULTS.md) for current native acceptance.
+
 ## Completed modules and APIs
 
 | Files | Public API and role |

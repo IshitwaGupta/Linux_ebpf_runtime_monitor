@@ -1,5 +1,7 @@
 # Audit and implementation roadmap
 
+This document preserves the initial audit and milestone evidence. See [final requirements compliance](requirements.md) and [final test results](TEST_RESULTS.md) for the current status.
+
 The audit used the root-level source and test trees on `Ishitwa`. The pre-milestone audit started at commit `1702364` and tracks only `main/.gitkeep`. The BPF sources, rules, tests, and `.gitignore` were already untracked. A clean checkout of that commit therefore lacks the working project files. Preserve the working tree and include the intended baseline only in a user-approved commit.
 
 ## Specification decisions
