@@ -1,0 +1,31 @@
+#ifndef MON_LOGGING_JSONL_WRITER_H
+#define MON_LOGGING_JSONL_WRITER_H
+
+#include "json_writer.h"
+
+struct mon_jsonl;
+struct mon_log_outputs;
+
+#define MON_JSONL_MAX_LINE_BYTES (64u * 1024u)
+#define MON_LOG_DIRECTORY "logs"
+
+/* Use a trusted directory and one handle per file. Initialize *out to NULL.
+ * Calls return zero or a negative errno. The file limit includes newlines. */
+int mon_jsonl_open(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);
+int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *record);
+int mon_jsonl_flush(struct mon_jsonl *file);
+/* Flushes, closes, and clears *file even on error. NULL handles are harmless. */
+int mon_jsonl_close(struct mon_jsonl **file);
+
+/* Opens events.jsonl and alerts.jsonl in an existing owner-only directory.
+ * Initialize *out to NULL. The same cap applies independently to each file.
+ * Records remain caller-owned, and calls must be serialized. */
+int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory,
+                         uint64_t max_file_bytes);
+int mon_log_event(struct mon_log_outputs *outputs, const struct mon_json_record *record);
+int mon_log_alert(struct mon_log_outputs *outputs, const struct mon_json_record *record);
+/* Both streams are attempted even after an error. The first error is returned. */
+int mon_log_outputs_flush(struct mon_log_outputs *outputs);
+int mon_log_outputs_close(struct mon_log_outputs **outputs);
+
+#endif
