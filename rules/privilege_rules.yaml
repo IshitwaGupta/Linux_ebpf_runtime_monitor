@@ -1,0 +1,12 @@
+rules:
+  - id: PRIVILEGE_001
+    name: Privilege change activity
+    description: Process attempted a privilege-related operation
+    event_type: CREDENTIAL_CHANGE
+    severity: HIGH
+    enabled: true
+    conditions:
+      operation:
+        - setuid
+        - setgid
+    tags: [privilege, credentials]

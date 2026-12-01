@@ -1,0 +1,23 @@
+rules:
+  - id: NETWORK_001
+    name: Unusual network endpoint
+    description: Process attempted a connection to an unusual endpoint
+    event_type: NETWORK_CONNECT
+    severity: MEDIUM
+    enabled: true
+    conditions:
+      destination_port:
+        - 4444
+        - 5555
+    tags: [network, unusual-endpoint]
+
+  - id: NETWORK_002
+    name: Local network connection
+    description: Process attempted a connection to localhost
+    event_type: NETWORK_CONNECT
+    severity: LOW
+    enabled: true
+    conditions:
+      destination_address:
+        - 127.0.0.1
+    tags: [network, local-connection]
