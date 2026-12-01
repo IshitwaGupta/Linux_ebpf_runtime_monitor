@@ -6,6 +6,8 @@ On the verified Ubuntu host, all 13 hooks attached and produced seven event type
 
 ## Build and run
 
+For an academic demonstration on native Ubuntu, run `bin/monitor-demo prepare` and then `bin/monitor-demo start` from the checkout. Start requests sudo for the live monitor and prints the loopback URL and password-file instructions. The dashboard’s **Demo guide** walks through the benign workloads. Use `bin/monitor-demo status` and `bin/monitor-demo stop` for that session.
+
 Use native Linux with readable kernel BTF and a Clang BPF backend. See the [dependencies and verified environment](docs/setup.md). From the repository root:
 
 ```bash

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 DASHBOARD = Path(sys.argv[1]).resolve()
@@ -22,6 +23,8 @@ LAUNCH = (
 )
 MOCK_MONITOR = """
 from pathlib import Path
+import json
+import os
 import signal
 import sys
 import time
@@ -35,6 +38,10 @@ signal.signal(signal.SIGTERM, stop)
 for log in ("events.jsonl", "alerts.jsonl"):
     path = root / log
     path.touch(mode=0o600)
+with os.fdopen(int(os.environ["MONITOR_DASHBOARD_POLICY_FD"]), "w") as policy:
+    json.dump({"schema_version": 1, "run_id": "test-run", "rules": [
+        {"id": "fixture-only", "enabled": True, "description": "fixture policy"}
+    ]}, policy)
 print("Collecting scope=all hooks=13", file=sys.stderr, flush=True)
 while True:
     time.sleep(0.1)
@@ -89,6 +96,19 @@ def check(work, port):
                 assert get(port, "incorrect")[0] == 401
                 status, body = get(port, token)
                 assert status == 200 and json.loads(body)["total_events"] == 0
+                for endpoint in ("/api/rules", "/api/health"):
+                    assert get(port, path=endpoint)[0] == 401
+                    assert get(port, token, endpoint, method="POST")[0] == 405
+                status, body = get(port, token, "/api/rules")
+                assert status == 200 and json.loads(body)["policy"]["rules"][0]["id"] == "fixture-only"
+                status, body = get(port, token, "/api/health")
+                health = json.loads(body)
+                assert status == 200 and health["status"] == "attached" and health["hooks"] == 13
+                assert health["run_id"] == "test-run" and health["metrics"]["rss_bytes"] > 0
+                assert health["metrics"]["cpu_percent"] is None
+                time.sleep(1.05)
+                status, body = get(port, token, "/api/health")
+                assert status == 200 and json.loads(body)["metrics"]["cpu_percent"] >= 0
 
                 append(directory / "events.jsonl", {
                     "run_id": "test-run", "event_id": 1, "event_type": "PROCESS_EXEC",
@@ -109,6 +129,9 @@ def check(work, port):
                 assert get(port, path=path)[0] == 401
                 status, body = get(port, token, path)
                 assert status == 200 and json.loads(body)["rows"][0]["r"]["event_id"] == 2
+                status, body = get(port, token, "/api/events?run=test-run&ids=1%2C2")
+                assert status == 200 and [item["r"]["event_id"] for item in json.loads(body)] == [2, 1]
+                assert get(port, token, "/api/events?ids=1")[0] == 400
                 append(directory / "sandbox.jsonl", {"session_id": "fixture", "status": "running"})
                 status, body = get(port, token, "/api/sandbox")
                 assert status == 200 and json.loads(body)["rows"][0]["status"] == "running"
@@ -119,6 +142,8 @@ def check(work, port):
                 assert status == 200 and json.loads(body)["rows"] == [
                     {"session_id": "fixture", "status": "complete", "output": "PASS fixture"}
                 ]
+                status, body = get(port, token, "/api/sandbox?session=fixture")
+                assert status == 200 and [row["status"] for row in json.loads(body)["history"]] == ["running", "complete"]
 
                 path = "/api/quarantine"
                 journal = directory / "quarantine.jsonl"
@@ -142,6 +167,11 @@ def check(work, port):
                 assert status == 200 and row["recorded_state"] == "stop_requested"
                 assert row["comm"] == "fixture" and row["score"] == 70
                 assert [entry["stage"] for entry in row["history"]] == ["signal_sent", "intent"]
+                status, body = get(port, token, "/api/summary?journals=1")
+                assert status == 200 and json.loads(body)["journals"] == {
+                    "quarantine": {"action": "quarantine", "stage": "signal_sent"},
+                    "sandbox": {"profile": None, "status": "complete"},
+                }
 
                 duplicate = subprocess.run(args, capture_output=True, text=True, timeout=3)
                 assert duplicate.returncode != 0 and "already running" in duplicate.stderr

@@ -1,8 +1,10 @@
 # Administrator dashboard
 
-The dashboard shows Overview, Events, Alerts, Processes, File activity, Network, Quarantine, and Sandbox. It uses Python’s standard library and binds to loopback. The Quarantine tab shows the last recorded custody and action history. The CLI provides live identity-checked status and runs approved controls. [Containment commands](../docs/containment.md)
+The dashboard opens to the Command center with telemetry counts, event activity, alert severity, recent findings, and protection status. Alerts include readable investigations with rules, process identity, risk contributions, and linked evidence. The Quarantine and Sandbox pages show journal timelines and CLI workflows. The CLI provides live identity-checked containment status and runs approved controls. [Containment commands](../docs/containment.md)
 
 For a live session, use the [combined startup and shutdown workflow](../docs/DEMO_GUIDE.md). The supervisor starts the dashboard as an ordinary user and passes read-only descriptors for the private event, alert, containment, and sandbox logs. Sign in with the session password from the private log directory.
+
+The dashboard uses Python’s standard library and binds to loopback. In managed mode, **Security rules** shows the parsed startup policy exported by the running C11 daemon, including disabled rules and effective thresholds. **System health** samples daemon CPU, RSS, and uptime from its pinned procfs record. CPU is the process’s consumption over the previous sampling interval on a one-core scale. The benchmark is historical and labeled separately. A log-only session cannot confirm monitor attachment, current resource usage, or which policy created the supplied files.
 
 For ordinary-user copies or fixture snapshots, run the standalone viewer:
 

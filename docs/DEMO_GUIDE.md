@@ -2,6 +2,15 @@
 
 Run from the repository root on native Ubuntu with kernel BTF. Build and run tests as an ordinary user. The commands marked `sudo` require administrator authorization. Use only the disposable workloads below and keep the session password and raw logs private.
 
+## Quick launcher
+
+```bash
+bin/monitor-demo prepare
+bin/monitor-demo start
+```
+
+The launcher uses `$PWD/logs/academic-demo`. Sign in with the printed instructions and open **Demo guide** in the sidebar. Use `bin/monitor-demo status` and `bin/monitor-demo stop` for that log directory. The bounded correlation fixture can be run separately with `bin/monitor-demo correlate --approve-containment` after stopping the managed session. The manual walkthrough below uses a fresh log directory and includes the network restriction and restoration steps.
+
 ## 1. Build, start, and inspect
 
 ```bash
@@ -18,6 +27,8 @@ sudo cat "$LOG_DIR/dashboard-token"
 ```
 
 Open `http://127.0.0.1:8765` as user `monitor` with the printed session password. The startup or status output includes the transient unit name. Paste it into the following command to confirm `Collecting scope=all hooks=13` on the verified kernel.
+
+Use **Security rules** to inspect the daemon’s loaded YAML policy and **System health** for current RSS, sampled CPU, uptime, and hooks. The benchmark section is historical. The recorded-snapshot viewer shows historical logs without claiming a live session or an active policy.
 
 ```bash
 read -r -p 'Managed systemd unit: ' UNIT

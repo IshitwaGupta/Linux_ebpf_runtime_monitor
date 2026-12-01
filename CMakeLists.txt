@@ -133,7 +133,7 @@ target_link_libraries(monitor_containment PRIVATE monitor_logging PkgConfig::JSO
 add_library(monitor_config STATIC src/config.c)
 target_link_libraries(monitor_config PUBLIC monitor_rules monitor_logging)
 
-add_executable(runtime-monitor src/main.c src/prototype_output.c)
+add_executable(runtime-monitor src/main.c src/prototype_output.c src/dashboard_policy.c)
 target_link_libraries(runtime-monitor PRIVATE monitor_config monitor_containment)
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
@@ -261,7 +261,7 @@ if(BUILD_TESTING)
     add_test(NAME prototype_output COMMAND Python3::Interpreter
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_prototype_demo.py"
              --fixture $<TARGET_FILE:test_prototype_output>)
-    add_executable(test_live_detection tests/unit_tests/test_live_detection.c src/prototype_output.c)
+    add_executable(test_live_detection tests/unit_tests/test_live_detection.c src/prototype_output.c src/dashboard_policy.c)
     target_include_directories(test_live_detection PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_live_detection PRIVATE monitor_config monitor_containment)
     target_link_options(test_live_detection PRIVATE "LINKER:--wrap=mon_containment_host_context")

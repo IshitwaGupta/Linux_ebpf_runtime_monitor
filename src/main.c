@@ -18,6 +18,7 @@
 #include "monitor/event_processor.h"
 #include "monitor/loader.h"
 #include "containment.h"
+#include "dashboard_policy.h"
 #include "prototype_output.h"
 
 #ifndef MON_DEFAULT_BPF_OBJECT
@@ -210,6 +211,7 @@ int main(int argc, char **argv)
         fputs("Could not enable line buffering for event output\n", stderr);
         goto cleanup;
     }
+    mon_dashboard_policy_publish(output.rules, &config.detector, output.run_id);
     if (mon_loader_load(&loader, (mon_u32)getpid()) < 0 ||
         mon_collector_open(&collector, bpf_map__fd(loader.events)) < 0)
         goto cleanup;

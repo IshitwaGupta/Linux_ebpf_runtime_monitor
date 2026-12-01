@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+checkout=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$checkout"
+logs="$checkout/logs/academic-demo"
+
+usage() {
+    cat <<'HELP'
+Usage: bin/monitor-demo COMMAND
+  prepare                         Build the monitor and run regressions.
+  start                           Start live capture and the dashboard with sudo.
+  status                          Show the managed demo service with sudo.
+  stop                            Stop the managed demo service with sudo.
+  correlate --approve-containment Run the bounded live fixture after stopping the
+                                  managed session. Approves only the fixture process.
+HELP
+}
+
+case ${1:-help} in
+    prepare)
+        [[ $# == 1 ]] || { usage >&2; exit 2; }
+        cmake -S . -B build
+        cmake --build build --parallel 4
+        ctest --test-dir build --output-on-failure
+        ;;
+    start)
+        [[ $# == 1 ]] || { usage >&2; exit 2; }
+        [[ -x build/runtime-monitor ]] || { echo 'Build first with bin/monitor-demo prepare.' >&2; exit 1; }
+        mkdir -p -- "$checkout/logs"
+        sudo install -d -o root -g root -m 0700 -- "$logs"
+        exec sudo env MONITOR_DAEMON="$checkout/build/runtime-monitor" "$checkout/bin/monitor" start \
+            --background --scope all --dashboard --log-dir "$logs"
+        ;;
+    status|stop)
+        [[ $# == 1 ]] || { usage >&2; exit 2; }
+        exec sudo "$checkout/bin/monitor" "$1" --log-dir "$logs"
+        ;;
+    correlate)
+        [[ $# == 2 && $2 == --approve-containment ]] || { usage >&2; exit 2; }
+        [[ -x build/runtime-monitor ]] || { echo 'Build first with bin/monitor-demo prepare.' >&2; exit 1; }
+        sudo -v
+        exec python3 -B tests/integration_tests/verify_live_prototype.py build/runtime-monitor --approve-containment
+        ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

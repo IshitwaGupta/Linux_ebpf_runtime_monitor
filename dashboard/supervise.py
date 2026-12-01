@@ -8,6 +8,7 @@ import http.client
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import signal
 import socket
@@ -45,11 +46,13 @@ def wait_ready(stop, process, check, message):
     raise RuntimeError(f"{message} (timed out)")
 
 
-def read_monitor(stream, attached):
+def read_monitor(stream, attached, attachment):
     with stream:
         for line in stream:
             sys.stderr.write(line)
-            if line.startswith("Collecting scope="):
+            match = re.fullmatch(r"Collecting scope=(process|all) hooks=([0-9]+)\n?", line)
+            if match:
+                attachment.update(scope=match[1], hooks=int(match[2]))
                 attached.set()
 
 
@@ -125,6 +128,7 @@ def run(uid, port, log_dir, monitor_args):
     account = pwd.getpwuid(uid)
     stop = threading.Event()
     attached = threading.Event()
+    attachment = {}
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
     monitor = dashboard = None
@@ -139,15 +143,45 @@ def run(uid, port, log_dir, monitor_args):
             raise RuntimeError("a monitor is already running for this checkout") from None
         directory = open_private(log_dir, stack)
         try:
+            policy = None
+            monitor_env = os.environ.copy()
+            monitor_env.pop("MONITOR_DASHBOARD_POLICY_FD", None)
+            try:
+                policy = os.memfd_create("monitor-policy", os.MFD_CLOEXEC)
+                stack.callback(os.close, policy)
+                monitor_env["MONITOR_DASHBOARD_POLICY_FD"] = str(policy)
+            except OSError:
+                pass
             monitor = subprocess.Popen(monitor_args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                       text=True, errors="replace", start_new_session=True)
-            output = threading.Thread(target=read_monitor, args=(monitor.stderr, attached))
+                                       text=True, errors="replace", start_new_session=True,
+                                       pass_fds=() if policy is None else (policy,), env=monitor_env)
+            output = threading.Thread(target=read_monitor, args=(monitor.stderr, attached, attachment))
             output.start()
             wait_ready(stop, monitor, attached.is_set, "live monitor did not attach")
             events = open_log(directory, "events.jsonl", stack)
             alerts = open_log(directory, "alerts.jsonl", stack)
             sandbox = open_log(directory, "sandbox.jsonl", stack, create=True)
             quarantine = open_log(directory, "quarantine.jsonl", stack, create=True)
+            descriptors = [events, alerts, sandbox, quarantine]
+            session_args = ["--monitor-pid", str(monitor.pid),
+                            "--scope", attachment["scope"], "--hooks", str(attachment["hooks"])]
+            if policy is not None:
+                try:
+                    policy_read = os.open(f"/proc/self/fd/{policy}", os.O_RDONLY)
+                except OSError:
+                    pass
+                else:
+                    stack.callback(os.close, policy_read)
+                    descriptors.append(policy_read)
+                    session_args += ["--policy-fd", str(policy_read)]
+            try:
+                metrics = os.open(f"/proc/{monitor.pid}/stat", os.O_RDONLY)
+            except OSError:
+                pass
+            else:
+                stack.callback(os.close, metrics)
+                descriptors.append(metrics)
+                session_args += ["--metrics-fd", str(metrics)]
             token = secrets.token_urlsafe(24)
             identity = {} if (uid, account.pw_gid) == (os.geteuid(), os.getegid()) else {
                 "user": uid, "group": account.pw_gid, "extra_groups": [],
@@ -157,9 +191,9 @@ def run(uid, port, log_dir, monitor_args):
                  "--events", log_dir / "events.jsonl", "--alerts", log_dir / "alerts.jsonl",
                  "--sandbox", log_dir / "sandbox.jsonl", "--sandbox-fd", str(sandbox),
                  "--quarantine", log_dir / "quarantine.jsonl", "--quarantine-fd", str(quarantine),
-                 "--events-fd", str(events), "--alerts-fd", str(alerts)],
+                 "--events-fd", str(events), "--alerts-fd", str(alerts), *session_args],
                 start_new_session=True,
-                pass_fds=(events, alerts, sandbox, quarantine),
+                pass_fds=descriptors,
                 env={"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "MONITOR_DASHBOARD_TOKEN": token},
                 **identity,
             )

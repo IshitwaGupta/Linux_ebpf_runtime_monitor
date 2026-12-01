@@ -6,6 +6,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dashboard_policy.h"
 #include "monitor/collector.h"
 #include "monitor/event_processor.h"
 #include "prototype_output.h"
@@ -76,6 +77,8 @@ int main(int argc, char **argv)
     assert(processor);
     struct mon_prototype_output output = {0};
     assert(mon_prototype_output_open_config(&output, argv[1], NULL, MON_TEST_RULES_DIR, processor) == 0);
+    struct mon_detector_config policy = mon_detector_config_defaults();
+    mon_dashboard_policy_publish(output.rules, &policy, output.run_id);
     struct mon_collector collector = {
         .processor = processor, .output = stdout,
         .on_event = mon_prototype_output_event, .event_context = &output,
