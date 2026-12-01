@@ -1,0 +1,158 @@
+cmake_minimum_required(VERSION 3.20)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
+    message(FATAL_ERROR "Use an out-of-source build such as cmake -S . -B build")
+endif()
+
+project(runtime_security_monitor LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf>=0.8)
+find_path(UTHASH_INCLUDE_DIR NAMES uthash.h REQUIRED)
+find_program(BPF_CLANG NAMES clang REQUIRED)
+find_program(BPFTOOL NAMES bpftool REQUIRED)
+
+set(BPF_BTF_FILE "/sys/kernel/btf/vmlinux" CACHE FILEPATH "Kernel BTF input")
+if(NOT EXISTS "${BPF_BTF_FILE}")
+    message(FATAL_ERROR "Kernel BTF input is missing: ${BPF_BTF_FILE}")
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(bpf_arch x86)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(bpf_arch arm64)
+else()
+    message(FATAL_ERROR "Unsupported BPF target architecture: ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+set(shared_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(bpf_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(vmlinux_header "${bpf_generated_dir}/vmlinux.h")
+set(bpf_output_dir "${CMAKE_CURRENT_BINARY_DIR}/bpf")
+file(MAKE_DIRECTORY "${bpf_generated_dir}" "${bpf_output_dir}")
+
+add_custom_command(
+    OUTPUT "${vmlinux_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DBPFTOOL=${BPFTOOL}" "-DBTF_FILE=${BPF_BTF_FILE}"
+            "-DOUTPUT=${vmlinux_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateVmlinux.cmake"
+    DEPENDS "${BPF_BTF_FILE}" "${BPFTOOL}" cmake/GenerateVmlinux.cmake
+    COMMENT "Generating vmlinux.h from ${BPF_BTF_FILE}"
+    VERBATIM
+)
+
+set(bpf_libbpf_include_flags)
+foreach(include_dir IN LISTS LIBBPF_INCLUDE_DIRS)
+    list(APPEND bpf_libbpf_include_flags "-I${include_dir}")
+endforeach()
+
+set(bpf_objects)
+foreach(monitor IN ITEMS process filesystem network privilege)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/bpf/${monitor}_monitor.bpf.c")
+    set(object "${bpf_output_dir}/${monitor}_monitor.bpf.o")
+    add_custom_command(
+        OUTPUT "${object}"
+        COMMAND "${BPF_CLANG}" -target bpfel -mcpu=v2 -O2 -g -Wall "-D__TARGET_ARCH_${bpf_arch}"
+                "-I${shared_include_dir}" -isystem "${bpf_generated_dir}"
+                ${bpf_libbpf_include_flags}
+                "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+                "-ffile-prefix-map=${bpf_generated_dir}=./generated"
+                -fdebug-compilation-dir=.
+                -MD -MF "${object}.d" -MT "${object}"
+                -c "${source}" -o "${object}"
+        DEPENDS "${source}" "${vmlinux_header}" "${BPF_CLANG}"
+        DEPFILE "${object}.d"
+        COMMENT "Compiling ${monitor} BPF program"
+        VERBATIM
+    )
+    list(APPEND bpf_objects "${object}")
+endforeach()
+
+set(linked_bpf_object "${bpf_output_dir}/monitor.bpf.o")
+add_custom_command(
+    OUTPUT "${linked_bpf_object}"
+    COMMAND "${BPFTOOL}" gen object "${linked_bpf_object}.tmp" ${bpf_objects}
+    COMMAND "${CMAKE_COMMAND}" -E rename "${linked_bpf_object}.tmp" "${linked_bpf_object}"
+    DEPENDS ${bpf_objects} "${BPFTOOL}"
+    COMMENT "Linking the BPF programs and merging their shared maps"
+    VERBATIM
+)
+add_custom_target(monitor_bpf ALL DEPENDS "${linked_bpf_object}")
+
+add_library(monitor_userspace STATIC
+    src/loader.c
+    src/collector.c
+    src/event_decoder.c
+    src/event_processor.c
+    src/process_tracker.c
+    src/terminal.c
+)
+target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(monitor_userspace SYSTEM PRIVATE "${UTHASH_INCLUDE_DIR}")
+target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
+
+add_library(monitor_detection STATIC
+    detection/rule_engine.c
+    detection/correlation_engine.c
+    detection/risk_scorer.c
+    detection/alert_manager.c
+    detection/detection.c
+)
+target_include_directories(monitor_detection PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(monitor_detection PUBLIC monitor_userspace)
+
+add_executable(runtime-monitor src/main.c)
+target_link_libraries(runtime-monitor PRIVATE monitor_detection monitor_userspace)
+target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
+add_dependencies(runtime-monitor monitor_bpf)
+
+foreach(target IN ITEMS monitor_userspace monitor_detection runtime-monitor)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_program(BASH_EXECUTABLE NAMES bash REQUIRED)
+    find_program(LLVM_READELF NAMES llvm-readelf REQUIRED)
+
+    add_executable(test_event_abi tests/unit_tests/test_event_abi.c)
+    add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
+    add_executable(test_process_tracker tests/unit_tests/test_process_tracker.c)
+    add_executable(test_event_processor tests/unit_tests/test_event_processor.c)
+    add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
+    add_executable(test_detection_pipeline tests/unit_tests/test_detection_pipeline.c)
+    target_include_directories(test_detection_pipeline PRIVATE "${shared_include_dir}")
+    target_compile_options(test_detection_pipeline PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+    target_compile_definitions(test_detection_pipeline PRIVATE MON_TEST_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rules")
+    target_link_libraries(test_detection_pipeline PRIVATE monitor_detection)
+    add_test(NAME detection_pipeline COMMAND test_detection_pipeline)
+    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_process_tracker test_event_processor test_bpf_object)
+        target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
+        target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+    endforeach()
+    target_link_libraries(test_bpf_object PRIVATE PkgConfig::LIBBPF)
+    target_link_libraries(test_event_decoder PRIVATE monitor_userspace)
+    target_link_libraries(test_process_tracker PRIVATE monitor_userspace)
+    target_link_libraries(test_event_processor PRIVATE monitor_userspace)
+    add_dependencies(test_bpf_object monitor_bpf)
+
+    add_test(NAME event_abi COMMAND test_event_abi)
+    add_test(NAME event_decoder COMMAND test_event_decoder)
+    add_test(NAME process_tracker COMMAND test_process_tracker)
+    add_test(NAME event_processor COMMAND test_event_processor)
+    add_test(NAME daemon_help COMMAND runtime-monitor --help)
+    add_test(NAME daemon_check_process COMMAND runtime-monitor --check-object --scope process)
+    add_test(NAME daemon_check_all COMMAND runtime-monitor --check-object --scope all)
+    add_test(NAME daemon_missing_object COMMAND runtime-monitor --check-object
+             --object "${CMAKE_CURRENT_BINARY_DIR}/absent.bpf.o")
+    add_test(NAME daemon_rejects_standalone COMMAND runtime-monitor --check-object
+             --object "${bpf_output_dir}/process_monitor.bpf.o")
+    set_tests_properties(daemon_missing_object daemon_rejects_standalone PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME bpf_object COMMAND test_bpf_object "${linked_bpf_object}")
+    add_test(NAME bpf_map_relocations
+             COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bpf_tests/check_linked_maps.sh"
+                     "${LLVM_READELF}" "${linked_bpf_object}")
+endif()

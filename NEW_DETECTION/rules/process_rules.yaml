@@ -1,0 +1,25 @@
+rules:
+  - id: PROCESS_001
+    name: Suspicious execution location
+    description: Process executed from a temporary directory
+    event_type: PROCESS_EXEC
+    severity: HIGH
+    enabled: true
+    conditions:
+      path_prefix:
+        - /tmp/
+        - /var/tmp/
+    tags: [process, execution, exec-from-temp]
+
+  - id: PROCESS_002
+    name: Shell process execution
+    description: A shell process was executed
+    event_type: PROCESS_EXEC
+    severity: MEDIUM
+    enabled: true
+    conditions:
+      comm:
+        - bash
+        - sh
+        - zsh
+    tags: [process, shell]
