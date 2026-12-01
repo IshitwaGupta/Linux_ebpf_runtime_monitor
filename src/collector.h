@@ -21,6 +21,7 @@ struct mon_collector {
     mon_u64 filtered;
     mon_u64 malformed;
     mon_u64 output_errors;
+    mon_u64 processing_errors;
     mon_u64 accepted[MON_EVENT_TYPE_MAX];
     mon_u64 rejected[MON_DECODE_STATUS_COUNT];
 };

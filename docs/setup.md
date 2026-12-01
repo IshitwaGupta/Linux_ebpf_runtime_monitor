@@ -48,7 +48,9 @@ sudo ./build/runtime-monitor --scope process --verbose
 sudo ./build/runtime-monitor --scope all --verbose
 ```
 
-Pass `--pid HOST_TGID` to limit terminal lines to one process. Kernel capture and aggregate counters still include other processes. Run in the host PID namespace so that `getpid()` configures the correct self-filter. The daemon writes events to stdout and startup diagnostics and counters to stderr. Press Ctrl+C or send SIGTERM to detach, drain the ring and report counters. A missing optional `openat2` or credential tracepoint is reported when attach returns an unavailable-hook error. Required hook errors, verifier errors and other attachment failures stop startup and release resources. The loader leaves kernel settings and pinning untouched.
+Pass `--pid HOST_TGID` to limit terminal lines to one process. Kernel capture and aggregate counters still include other processes. Run in the host PID namespace so that `getpid()` configures the correct self-filter. The daemon writes events to stdout and startup diagnostics and counters to stderr. Press Ctrl+C or send SIGTERM to detach, drain the ring and report counters. Missing optional `openat2` or credential tracepoints are reported and skipped when attachment returns `ENOENT` or `EOPNOTSUPP`. Any other attachment failure rolls back links already attached.
+
+With `--scope all`, selected load errors that can arise from program incompatibility trigger one retry with all seven optional programs disabled. The first error and the reduced coverage are reported on stderr. Any failure of the required-only retry stops startup. Direct permission errors and process-only load failures stop startup on the first attempt. This fallback policy has been verified with offline injected failures. Live fallback, attachment rollback and portability across kernels remain unverified.
 
 The bounded smoke test runs the monitor as root and the fixtures as the invoking regular user. If the invoking terminal needs interactive authentication, establish sudo credentials there first.
 

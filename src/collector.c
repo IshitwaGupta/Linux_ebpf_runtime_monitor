@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include <bpf/libbpf.h>
@@ -23,28 +24,28 @@ int mon_collector_record(void *context, void *data, size_t size)
     }
 
     ++collector->accepted[event.header.event_type];
-    /* The TGID display filter must not hide parents or children from tracking. */
-    mon_event_id id = 0;
-    if (collector->processor) {
-        id = mon_event_processor_record(collector->processor, &event, NULL);
-        if (!id)
-            return -EOVERFLOW;
+    bool filtered = collector->pid_filter && event.header.pid != collector->pid_filter;
+    bool print_context = !filtered && collector->process_output;
+    struct mon_enriched_event snapshot;
+    if (print_context && !collector->processor) {
+        ++collector->processing_errors;
+        return -EINVAL;
     }
-    if (collector->pid_filter && event.header.pid != collector->pid_filter) {
+
+    /* The TGID display filter must not hide parents or children from tracking. */
+    if (collector->processor &&
+        !mon_event_processor_record(collector->processor, &event, print_context ? &snapshot : NULL)) {
+        ++collector->processing_errors;
+        return -EOVERFLOW;
+    }
+    if (filtered) {
         ++collector->filtered;
         return 0;
     }
-    if (mon_print_event(collector->output, &event) < 0) {
+    if (mon_print_event(collector->output, &event) < 0 ||
+        (print_context && mon_print_process_context(collector->process_output, &snapshot) < 0)) {
         ++collector->output_errors;
         return -EIO;
-    }
-    if (collector->process_output) {
-        struct mon_enriched_event stored;
-        if (!collector->processor || !mon_event_processor_get(collector->processor, id, &stored) ||
-            mon_print_process_context(collector->process_output, &stored) < 0) {
-            ++collector->output_errors;
-            return -EIO;
-        }
     }
 
     ++collector->emitted;
@@ -93,6 +94,8 @@ void mon_collector_report(const struct mon_collector *collector)
             " malformed=%" PRIu64 " output_errors=%" PRIu64 "\n",
             collector->records, collector->emitted, collector->filtered,
             collector->malformed, collector->output_errors);
+    if (collector->processing_errors)
+        fprintf(stderr, "Collector processing_errors=%" PRIu64 "\n", collector->processing_errors);
     for (mon_u16 type = 1; type < MON_EVENT_TYPE_MAX; ++type) {
         if (collector->accepted[type])
             fprintf(stderr, "Decoded %s=%" PRIu64 "\n", mon_event_name(type), collector->accepted[type]);

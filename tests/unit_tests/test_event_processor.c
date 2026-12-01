@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -108,7 +109,12 @@ static int collector_processes_before_display_filter(void)
     };
     fork_event.hdr.flags |= MON_FLAG_CHILD_ID_VALID | MON_FLAG_CHILD_PPID_VALID;
     CHECK(mon_collector_record(&collector, &fork_event, sizeof(fork_event) - 1) == 0);
+    fork_event.creator_tid = 40;
+    CHECK(mon_collector_record(&collector, &fork_event, sizeof(fork_event)) == 0);
     CHECK(!mon_event_processor_history_bounds(processor, &first, &last));
+    struct mon_process_snapshot child;
+    CHECK(!mon_event_processor_process_lookup(processor, (struct mon_process_id){42, 15}, &child));
+    fork_event.creator_tid = 41;
     CHECK(mon_collector_record(&collector, &fork_event, sizeof(fork_event)) == 0);
 
     struct mon_process_exit_event exit_event = {.hdr = header(MON_EVENT_PROCESS_EXIT, sizeof(exit_event), 18)};
@@ -116,8 +122,9 @@ static int collector_processes_before_display_filter(void)
     exit_event.hdr.tid = 42;
     exit_event.hdr.start_time_ns = 15;
     CHECK(mon_collector_record(&collector, &exit_event, sizeof(exit_event)) == 0);
-    CHECK(collector.records == 3 && collector.emitted == 1 && collector.filtered == 1 &&
-          collector.malformed == 1);
+    CHECK(collector.records == 4 && collector.emitted == 1 && collector.filtered == 1 &&
+          collector.malformed == 2 && collector.rejected[MON_DECODE_PAYLOAD] == 1 &&
+          collector.rejected[MON_DECODE_SIZE] == 1);
     CHECK(mon_event_processor_get(processor, 1, &stored));
     CHECK(stored.process.child.id.tgid == 42 && stored.process.child.parent.tgid == 41);
     CHECK(mon_event_processor_get(processor, 2, &stored));
@@ -213,8 +220,34 @@ static int history_keeps_inherited_images(void)
     return 0;
 }
 
+static int context_write_error_keeps_history(void)
+{
+    struct mon_event_processor *processor = new_processor(4);
+    FILE *output = tmpfile();
+    FILE *process_output = fopen("/dev/full", "w");
+    CHECK(processor && output && process_output);
+    CHECK(setvbuf(process_output, NULL, _IONBF, 0) == 0);
+    struct mon_collector collector = {
+        .processor = processor, .output = output, .process_output = process_output,
+    };
+    struct mon_process_exit_event event = {.hdr = header(MON_EVENT_PROCESS_EXIT, sizeof(event), 10)};
+    CHECK(mon_collector_record(&collector, &event, sizeof(event)) == -EIO);
+    CHECK(collector.records == 1 && collector.output_errors == 1);
+    CHECK(collector.emitted == 0 && collector.processing_errors == 0);
+    CHECK(collector.accepted[MON_EVENT_PROCESS_EXIT] == 1);
+    struct mon_enriched_event stored;
+    CHECK(mon_event_processor_get(processor, 1, &stored));
+    CHECK(stored.process.subject.lifecycle == MON_PROCESS_LEADER_EXITED);
+    char line[256];
+    CHECK(fseek(output, 0, SEEK_SET) == 0);
+    CHECK(fgets(line, sizeof(line), output) && strstr(line, "PROCESS_EXIT pid=41"));
+    CHECK(fclose(output) == 0 && fclose(process_output) == 0);
+    mon_event_processor_destroy(processor);
+    return 0;
+}
+
 int main(void)
 {
     return history_owns_snapshots() || collector_processes_before_display_filter() ||
-           history_keeps_inherited_images();
+           history_keeps_inherited_images() || context_write_error_keeps_history();
 }

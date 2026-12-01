@@ -3,19 +3,40 @@
 #include <stdbool.h>
 #include <string.h>
 
+enum {
+    common_flags = MON_FLAG_READ_FAILED | MON_FLAG_START_TIME_VALID |
+                   MON_FLAG_PPID_VALID | MON_FLAG_COMM_VALID,
+    path_flags = MON_FLAG_PATH_VALID | MON_FLAG_PATH_TRUNCATED,
+};
+
 static const struct {
     size_t size;
     const char *name;
+    mon_u32 flags;
 } event_types[MON_EVENT_TYPE_MAX] = {
-    [MON_EVENT_PROCESS_EXEC] = {sizeof(struct mon_process_exec_event), "PROCESS_EXEC"},
-    [MON_EVENT_PROCESS_EXEC_ATTEMPT] = {
-        sizeof(struct mon_process_exec_attempt_event), "PROCESS_EXEC_ATTEMPT",
+    [MON_EVENT_PROCESS_EXEC] = {
+        sizeof(struct mon_process_exec_event), "PROCESS_EXEC", path_flags,
     },
-    [MON_EVENT_PROCESS_FORK] = {sizeof(struct mon_process_fork_event), "PROCESS_FORK"},
-    [MON_EVENT_PROCESS_EXIT] = {sizeof(struct mon_process_exit_event), "PROCESS_EXIT"},
-    [MON_EVENT_FILE_OPEN] = {sizeof(struct mon_file_open_event), "FILE_OPEN"},
-    [MON_EVENT_NET_CONNECT] = {sizeof(struct mon_net_connect_event), "NETWORK_CONNECT"},
-    [MON_EVENT_CRED_CHANGE] = {sizeof(struct mon_cred_change_event), "CREDENTIAL_CHANGE"},
+    [MON_EVENT_PROCESS_EXEC_ATTEMPT] = {
+        sizeof(struct mon_process_exec_attempt_event), "PROCESS_EXEC_ATTEMPT", path_flags,
+    },
+    [MON_EVENT_PROCESS_FORK] = {
+        sizeof(struct mon_process_fork_event), "PROCESS_FORK",
+        MON_FLAG_CHILD_ID_VALID | MON_FLAG_CHILD_PPID_VALID,
+    },
+    [MON_EVENT_PROCESS_EXIT] = {
+        sizeof(struct mon_process_exit_event), "PROCESS_EXIT", MON_FLAG_EXIT_CODE_VALID,
+    },
+    [MON_EVENT_FILE_OPEN] = {
+        sizeof(struct mon_file_open_event), "FILE_OPEN",
+        path_flags | MON_FLAG_OPEN_FLAGS_VALID | MON_FLAG_OPEN_MODE_VALID | MON_FLAG_RESOLVE_VALID,
+    },
+    [MON_EVENT_NET_CONNECT] = {
+        sizeof(struct mon_net_connect_event), "NETWORK_CONNECT", MON_FLAG_ENDPOINT_VALID,
+    },
+    [MON_EVENT_CRED_CHANGE] = {
+        sizeof(struct mon_cred_change_event), "CREDENTIAL_CHANGE", MON_FLAG_OLD_IDS_VALID,
+    },
 };
 
 static const struct {
@@ -59,9 +80,35 @@ static bool valid_path(const char *path, mon_u16 length, mon_u32 flags)
         return length == 0 && !(flags & MON_FLAG_PATH_TRUNCATED);
     if (length >= MON_MAX_PATH_LEN)
         return false;
-    if ((flags & MON_FLAG_PATH_TRUNCATED) && length != MON_MAX_PATH_LEN - 1)
+    if (((flags & MON_FLAG_PATH_TRUNCATED) != 0) != (length == MON_MAX_PATH_LEN - 1))
         return false;
     return memchr(path, '\0', (size_t)length + 1) == path + length;
+}
+
+static bool valid_header(const struct mon_event_header *header)
+{
+    mon_u32 flags = header->flags;
+    return !(flags & ~(common_flags | event_types[header->event_type].flags)) &&
+           header->pid && header->tid &&
+           (!(flags & MON_FLAG_START_TIME_VALID) || header->start_time_ns <= header->timestamp_ns) &&
+           (!(flags & MON_FLAG_PPID_VALID) || header->ppid != header->pid) &&
+           (!(flags & MON_FLAG_COMM_VALID) || memchr(header->comm, '\0', sizeof(header->comm)));
+}
+
+static bool valid_fork(const struct mon_process_fork_event *event)
+{
+    const struct mon_event_header *header = &event->hdr;
+    if (event->creator_tgid != header->pid || event->creator_tid != header->tid ||
+        !event->child_tgid || event->child_tgid == header->pid)
+        return false;
+    if ((header->flags & MON_FLAG_CHILD_PPID_VALID) && event->child_ppid == event->child_tgid)
+        return false;
+    if (!(header->flags & MON_FLAG_CHILD_ID_VALID))
+        return true;
+    return event->child_tid == event->child_tgid &&
+           event->child_start_time_ns <= header->timestamp_ns &&
+           (!(header->flags & MON_FLAG_START_TIME_VALID) ||
+            event->child_start_time_ns >= header->start_time_ns);
 }
 
 static bool valid_payload(const struct mon_decoded_event *event)
@@ -73,13 +120,14 @@ static bool valid_payload(const struct mon_decoded_event *event)
     case MON_EVENT_PROCESS_EXEC_ATTEMPT:
         return valid_path(event->wire.exec_attempt.path, event->wire.exec_attempt.path_len, flags);
     case MON_EVENT_PROCESS_FORK:
+        return valid_fork(&event->wire.fork);
     case MON_EVENT_PROCESS_EXIT:
-        return true;
+        return event->header.tid == event->header.pid;
     case MON_EVENT_FILE_OPEN: {
         const struct mon_file_open_event *file = &event->wire.file;
         return (file->syscall_kind == MON_FILE_SYSCALL_OPENAT2 ||
                 (file->syscall_kind == MON_FILE_SYSCALL_OPENAT && !(flags & MON_FLAG_RESOLVE_VALID))) &&
-               !(flags & MON_FLAG_RESULT_VALID) && valid_path(file->path, file->path_len, flags);
+               valid_path(file->path, file->path_len, flags);
     }
     case MON_EVENT_NET_CONNECT: {
         const struct mon_net_connect_event *net = &event->wire.net;
@@ -117,7 +165,7 @@ enum mon_decode_status mon_decode_event(const void *data, size_t size,
         return MON_DECODE_TYPE;
     if (size != event_types[header.event_type].size)
         return MON_DECODE_SIZE;
-    if ((header.flags & MON_FLAG_COMM_VALID) && !memchr(header.comm, '\0', sizeof(header.comm)))
+    if (!valid_header(&header))
         return MON_DECODE_PAYLOAD;
 
     event->header = header;

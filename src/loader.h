@@ -15,6 +15,7 @@ struct mon_loader {
     struct bpf_map *events;
     struct bpf_map *stats;
     struct bpf_link **links;
+    char *optional_retry_path;
     unsigned int link_count;
 };
 

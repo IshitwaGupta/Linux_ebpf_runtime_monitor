@@ -139,6 +139,12 @@ Both monitors and workloads exited zero and the cleanup markers were present. Ke
 
 A fresh unprivileged review build also passed all 11 CTests. See the [integration runbook](../tests/integration_tests/README.md#process-tracker-smoke-test).
 
+### Telemetry corrections and remaining verification
+
+The post-Milestone 3 batch validates process relationships and event-specific flags before tracker mutation, separates collector processing errors from write failures, and adds required-only fallback and partial attachment rollback to the loader. Wire schema 2 and the BPF producers are unchanged. Offline fixtures cover raw paths, endpoint formatting, and the six credential requests. Default and Release built on x86-64 Linux `7.0.0-44-generic` with GCC 15.2.0, Clang 21.1.8 and libbpf 1.6.3. Each passed all 11 CTests and the standalone injected loader test. Valgrind 3.26.0 reported zero errors and no memory outstanding across five runs in each build. See the [offline test commands](../tests/unit_tests/README.md#loader-failure-fixtures).
+
+The prior smoke remains the only live evidence. A follow-up approved run should check the stricter decoder against live records and exercise optional-hook fallback, partial attachment cleanup and kernel loss reporting where reproducible. Registering the loader fixture in CTest and agreeing how detection results reference normalized telemetry and evidence require coordination with the integration and detection owners before end-to-end alert work.
+
 ## Optional Version 2 incident response
 
 Start this work only after Version 1 meets its release gates. Version 1 remains observational. Define and review an incident response design before adding response code.

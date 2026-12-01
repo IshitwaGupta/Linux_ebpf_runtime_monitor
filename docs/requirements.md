@@ -43,6 +43,15 @@ Audit baseline and Milestones 1–3 verification for 30 November 2026 on branch 
 
 See [Milestone 3 results](implementation_plan.md#milestone-3-results) for the tracker and filesystem smoke and [wire schema](event_schema.md) for the ABI contract.
 
+### Telemetry correction verification
+
+| Requirements | New evidence | Still open |
+| --- | --- | --- |
+| K01–K05, A03, A05 | Default and Release fixtures distinguish attempted operations from image replacement, cover validity flags and raw file paths, format IPv4 and IPv6 with host-order ports, verify all six credential operation decodings, and reject inconsistent relationships before tracking. | Live coverage for worker-thread lifecycle, partial `openat2`, IPv6 and five additional credential operations. Raw paths and syscall-entry requests cannot establish resolved objects or outcomes. |
+| K07–K08 | The linked ELF remained byte-identical to the Milestone 3 build and both ELF checks passed. Offline collector fixtures verify malformed-record rejection and separate processing and terminal-output errors. | Sustained ring pressure and interrupted-drain accounting need targeted testing. The prior live test observed zero ring reservation drops. |
+| A01–A02 | Schema 2 headers are unchanged. The standalone loader test injects load and attachment failures against the linked ELF and verifies required-only retry and reverse-order link rollback. | Actual verifier behaviour with unavailable optional hooks and kernel-side resource release after a partial attachment failure need an approved live run. The loader fixture needs CTest registration by the integration owner. |
+| T01–T03 | Default and Release each passed 11 of 11 offline CTests and the standalone loader test. In both builds, Memcheck on the decoder, tracker, processor, loader test and daemon object preflight reported zero errors and zero bytes in use at exit. | No new live verification or overhead measurement. |
+
 The proposal's overhead and observability goals are evaluated with measured overhead and explicit hook coverage. Selective hooks and loss counters define what the monitor can substantiate.
 
 ## Optional Version 2 incident response
