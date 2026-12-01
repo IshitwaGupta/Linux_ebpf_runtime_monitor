@@ -147,6 +147,7 @@ def run(uid, port, log_dir, monitor_args):
             events = open_log(directory, "events.jsonl", stack)
             alerts = open_log(directory, "alerts.jsonl", stack)
             sandbox = open_log(directory, "sandbox.jsonl", stack, create=True)
+            quarantine = open_log(directory, "quarantine.jsonl", stack, create=True)
             token = secrets.token_urlsafe(24)
             identity = {} if (uid, account.pw_gid) == (os.geteuid(), os.getegid()) else {
                 "user": uid, "group": account.pw_gid, "extra_groups": [],
@@ -155,9 +156,10 @@ def run(uid, port, log_dir, monitor_args):
                 [DASHBOARD / "run.sh", "--port", str(port),
                  "--events", log_dir / "events.jsonl", "--alerts", log_dir / "alerts.jsonl",
                  "--sandbox", log_dir / "sandbox.jsonl", "--sandbox-fd", str(sandbox),
+                 "--quarantine", log_dir / "quarantine.jsonl", "--quarantine-fd", str(quarantine),
                  "--events-fd", str(events), "--alerts-fd", str(alerts)],
                 start_new_session=True,
-                pass_fds=(events, alerts, sandbox),
+                pass_fds=(events, alerts, sandbox, quarantine),
                 env={"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "MONITOR_DASHBOARD_TOKEN": token},
                 **identity,
             )

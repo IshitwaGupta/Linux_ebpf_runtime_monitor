@@ -8,6 +8,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 LOCK = threading.Lock()
 SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+CUSTODY = ("unmanaged", "stop_pending", "stop_requested", "release_pending", "released",
+           "terminate_pending", "terminate_requested")
+CONTAINMENT_TRANSITIONS = {"quarantine": (1, 2), "release": (3, 4), "terminate": (5, 6)}
 
 
 class Tail:
@@ -76,9 +79,17 @@ def g(d, *keys):
     return d
 
 
+def containment_identity(process, proof):
+    pid, ticks, boot = g(process, "tgid"), g(proof, "start_ticks"), g(proof, "boot_id")
+    if (type(pid) is int and 0 < pid < 2**31 and type(ticks) is int and ticks >= 0
+            and isinstance(boot, str) and len(boot) == 36):
+        return pid, ticks, boot
+    return None
+
+
 class Data:
-    def __init__(s, ev, al, sandbox=None):
-        s.ev, s.al, s.sandbox = ev, al, sandbox
+    def __init__(s, ev, al, sandbox=None, quarantine=None):
+        s.ev, s.al, s.sandbox, s.quarantine = ev, al, sandbox, quarantine
 
     def refresh(s):
         s.ev.poll(); s.al.poll()
@@ -101,6 +112,82 @@ class Data:
             if len(latest) >= 200:
                 break
         return {"rows": list(latest.values()), "error": s.sandbox.err}
+
+    def containment(s, a):
+        if s.quarantine is None:
+            return {"rows": [], "total": 0, "error": None, "invalid": 0, "truncated": False}
+        s.quarantine.poll()
+        histories, identities, states = {}, {}, {}
+        invalid = s.quarantine.bad
+        for record in s.quarantine.recs:
+            alert_id, action, stage = (record.get(key) for key in ("alert_id", "action", "stage"))
+            identity = containment_identity(record, record)
+            prior = record.get("prior_custody")
+            if (record.get("schema_version") != 1 or not isinstance(alert_id, str) or not alert_id
+                    or not isinstance(action, str) or action not in CONTAINMENT_TRANSITIONS
+                    or stage not in ("rejected", "intent", "signal_sent", "failed")
+                    or stage != "rejected" and identity is None
+                    or stage == "failed" and (type(prior) is not int or not 0 <= prior < len(CUSTODY))):
+                invalid += 1
+                continue
+            if stage != "rejected":
+                if identities.setdefault(alert_id, identity) != identity:
+                    invalid += 1
+                    continue
+                pending, sent = CONTAINMENT_TRANSITIONS[action]
+                state = {"intent": pending, "signal_sent": sent, "failed": prior}[stage]
+                states[identity] = CUSTODY[state]
+            # Iteration order from newest action, even when it belongs to an older case.
+            history = histories.pop(alert_id, [])
+            history.append(record)
+            histories[alert_id] = history
+
+        selected = a.get("alert")
+        keys = ([selected] if selected in histories else []) if selected else list(reversed(histories))[:200]
+        wanted = set(keys)
+        alerts = {record["alert_id"]: record for record in s.al.recs
+                  if isinstance(record.get("alert_id"), str) and record["alert_id"] in wanted}
+        rows = []
+        for alert_id in keys:
+            history = histories[alert_id]
+            identity = identities.get(alert_id)
+            alert = alerts.get(alert_id)
+            process = g(alert, "process")
+            proof = g(alert, "containment_identity")
+            candidate = identity or next((target for record in reversed(history)
+                                          if (target := containment_identity(record, record))), None)
+            alert_identity = containment_identity(process, proof)
+            if candidate and (g(process, "tgid") not in (None, candidate[0])
+                              or proof and alert_identity != candidate):
+                alert, process = None, None
+            source = "journal" if identity else "rejected candidate" if candidate else "alert" if alert_identity else None
+            candidate = candidate or alert_identity
+            latest = {}
+            quarantine, quarantine_finished = None, False
+            for record in reversed(history):
+                action, stage = record["action"], record["stage"]
+                latest.setdefault(action, record)
+                if action != "quarantine" or stage == "rejected" or quarantine is not None:
+                    continue
+                if stage == "signal_sent" or stage == "intent" and not quarantine_finished:
+                    quarantine = record
+                quarantine_finished = True
+            row = {"alert_id": alert_id, "pid": candidate[0] if candidate else g(process, "tgid"),
+                   "boot_id": candidate[2] if candidate else None,
+                   "start_ticks": str(candidate[1]) if candidate else None,
+                   "identity_source": source,
+                   "comm": g(process, "comm"), "comm_hex": g(process, "comm_hex"),
+                   "severity": g(alert, "severity"), "score": g(alert, "score"),
+                   "reason": g(alert, "explanation"), "alert_available": alert is not None,
+                   "recorded_state": states.get(identity), "quarantine": quarantine,
+                   "release": latest.get("release"), "terminate": latest.get("terminate"),
+                   "history_count": len(history)}
+            if selected:
+                row["alert"] = alert
+                row["history"] = list(reversed(history))
+            rows.append(row)
+        return {"rows": rows, "total": len(histories), "error": s.quarantine.err, "invalid": invalid,
+                "truncated": s.quarantine.total > len(s.quarantine.recs)}
 
     def wall_ms(s, run, mono):
         o = s.off.get(run)
@@ -231,7 +318,8 @@ def make_handler(data, allowed_hosts, token=None):
     static = {"/": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
               "/app.js": ("app.js", "application/javascript; charset=utf-8")}
     api = {"/api/summary": lambda a: data.summary(), "/api/events": data.events, "/api/alerts": data.alerts,
-           "/api/processes": data.processes, "/api/network": data.network, "/api/sandbox": data.sandbox_sessions}
+           "/api/processes": data.processes, "/api/network": data.network, "/api/sandbox": data.sandbox_sessions,
+           "/api/quarantine": data.containment}
     authorization = b"Basic " + base64.b64encode(f"monitor:{token}".encode()) if token else None
 
     class H(BaseHTTPRequestHandler):
@@ -289,22 +377,28 @@ def main():
     p.add_argument("--alerts-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument("--sandbox", help="Sandbox journal path (defaults beside the event log)")
     p.add_argument("--sandbox-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--quarantine", help="Containment journal path (defaults beside the event log)")
+    p.add_argument("--quarantine-fd", type=int, help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.host not in ("127.0.0.1", "localhost"):
         sys.exit("refusing to bind to non-loopback address")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("warning: running as root is not required; consider an unprivileged user", file=sys.stderr)
     token = os.environ.pop("MONITOR_DASHBOARD_TOKEN", None)
-    if a.events_fd is not None or a.alerts_fd is not None or a.sandbox_fd is not None:
+    if any(fd is not None for fd in (a.events_fd, a.alerts_fd, a.sandbox_fd, a.quarantine_fd)):
         if a.events_fd is None or a.alerts_fd is None or not token or os.geteuid() == 0:
             p.error("managed dashboard needs two log descriptors, a password and an ordinary user")
         os.fstat(a.events_fd)
         os.fstat(a.alerts_fd)
         if a.sandbox_fd is not None:
             os.fstat(a.sandbox_fd)
+        if a.quarantine_fd is not None:
+            os.fstat(a.quarantine_fd)
     sandbox_log = a.sandbox or os.path.join(os.path.dirname(a.events), "sandbox.jsonl")
+    quarantine_log = a.quarantine or os.path.join(os.path.dirname(a.events), "quarantine.jsonl")
     data = Data(Tail(a.events, a.max_records, a.events_fd), Tail(a.alerts, a.max_records, a.alerts_fd),
-                Tail(sandbox_log, min(a.max_records, 2000), a.sandbox_fd))
+                Tail(sandbox_log, min(a.max_records, 2000), a.sandbox_fd),
+                Tail(quarantine_log, a.max_records, a.quarantine_fd))
     hosts = {f"127.0.0.1:{a.port}", f"localhost:{a.port}"}
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts, token))
     print(f"Dashboard: http://127.0.0.1:{a.port}\n events: {a.events}\n alerts: {a.alerts}\nCtrl+C to stop")

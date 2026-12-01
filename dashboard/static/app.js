@@ -24,6 +24,41 @@ const evRow = (x, i) => { const r = x.r, p = r.process || {};
 const EV_HEAD = ["Time", "ID", "Type", "Process", "PID", "UID", "Detail", "Phase/outcome"];
 const NET_HEAD = ["Time", "Process", "PID", "Executable", "Destination IP", "Port", "Family", "Phase/outcome"];
 const netInputs = ["#net-pid", "#net-destination", "#net-port", "#net-family"];
+const custodyLabel = {
+  unmanaged: "Unmanaged", stop_pending: "Stop intent pending", stop_requested: "Stop signal accepted",
+  release_pending: "Release intent pending", released: "Continue signal accepted",
+  terminate_pending: "Termination intent pending", terminate_requested: "Kill signal accepted",
+};
+const timeLabel = record => record?.wall_time_unix_ns
+  ? new Date(record.wall_time_unix_ns / 1e6).toLocaleString() : "—";
+const actionOutcome = record => {
+  if (!record) return "—";
+  if (record.stage === "signal_sent") return "Signal accepted";
+  if (record.stage === "intent") return "Intent recorded; outcome unknown";
+  return `${record.stage === "rejected" ? "Rejected" : "Failed"} (errno ${record.errno ?? "unknown"})`;
+};
+const actionCell = record => record
+  ? `<td title="${esc(timeLabel(record))}">${esc(actionOutcome(record))}</td>` : "<td>—</td>";
+const quarantineRow = row => {
+  const identity = row.boot_id ? `${row.boot_id} / ${row.start_ticks}` : "Unavailable";
+  const name = row.comm ?? (row.comm_hex ? `0x${row.comm_hex}` : "Unavailable");
+  const reason = row.reason ?? (row.alert_available ? "No alert explanation recorded" : "Alert details unavailable");
+  return `<tr><td>${esc(name)}</td><td>${esc(row.pid ?? "—")}</td>
+    <td class="mono" title="${esc(identity)}">${esc(identity)}${row.identity_source === "rejected candidate" ? " (candidate)" : row.identity_source === "alert" ? " (alert)" : ""}</td>
+    <td class="mono">${esc(row.alert_id)}</td><td>${row.severity ? sevB(row.severity) : "—"}</td>
+    <td>${esc(row.score ?? "—")}</td><td>${esc(timeLabel(row.quarantine))}${row.quarantine?.stage === "intent" ? " (intent)" : ""}</td>
+    <td title="${esc(reason)}">${esc(reason)}</td><td>${esc(custodyLabel[row.recorded_state] ?? "No recorded state")}</td>
+    ${actionCell(row.release)}${actionCell(row.terminate)}
+    <td><a href="#" data-containment="${esc(row.alert_id)}">View history (${row.history_count})</a></td></tr>`;
+};
+const containmentCommands = [
+  ["Set the log directory and alert ID", `read -r -p 'Monitor log directory: ' LOG_DIR
+read -r -p 'Containment alert ID: ' ALERT_ID`],
+  ["Observe current state", 'sudo bin/monitor containment status --log-dir "$LOG_DIR" --alert "$ALERT_ID"'],
+  ...["quarantine", "release", "terminate"].map(action => [
+    `Approve ${action}`, `sudo bin/monitor ${action} --log-dir "$LOG_DIR" --alert "$ALERT_ID" --approve`,
+  ]),
+];
 const netRow = (x, i) => {
   const r = x.r, p = r.process || {}, n = r.payload || {};
   return `<tr data-i="${i}"><td>${esc(ts(x) || mono(r))}</td><td>${esc(p.comm)}</td><td>${esc(p.tgid)}</td>
@@ -88,7 +123,19 @@ const views = {
     $("#view").innerHTML = table(["Last seen", "PID", "Name", "UID", "Parent PID", "Events", "Event types", "Alerts", "Exit seen"], S.rows.map((p, i) =>
       `<tr data-i="${i}"><td>${esc(p.t ? new Date(p.t).toLocaleTimeString() : (p.last / 1e9).toFixed(3) + "s")}</td><td>${esc(p.tgid)}</td><td>${esc(p.comm)}</td><td>${esc(p.uid)}</td><td>${esc(p.parent_tgid)}</td><td>${p.count}</td><td>${esc(kv(p.types))}</td><td>${p.alerts || ""}</td><td>${p.exit_seen ? "yes" : ""}</td></tr>`));
     $("#view").insertAdjacentHTML("afterbegin", `<p class="note">Processes are keyed by PID and start time. An exit record is advisory and does not prove the process is gone.</p>`); },
-  async quarantine() { $("#view").innerHTML = `<div class="card"><h2>Quarantine</h2><p class="note">Quarantine is still under development, so there is no data to show. This dashboard is read-only and will not change quarantine state.</p></div>`; },
+  async quarantine() {
+    const {rows, total, invalid, truncated, error} = await api("quarantine");
+    if (S.tab !== "quarantine") return;
+    $("#view").innerHTML = `<p class="note">Showing ${rows.length} of ${total} recorded alert cases. A signal accepted by the kernel does not confirm the current process state. Use <code>containment status</code> for a live, identity-checked observation.</p>
+      ${error ? `<p class="note">Containment journal: ${esc(error)}</p>` : ""}
+      ${invalid ? `<p class="note">${invalid} invalid journal records omitted.</p>` : ""}
+      ${truncated ? `<p class="note">Older journal records are outside the dashboard’s loaded window.</p>` : ""}`
+      + table(["Process", "PID", "Identity (boot ID / start ticks)", "Alert ID", "Severity", "Risk score",
+               "Quarantine time", "Alert reason", "Last recorded state", "Release", "Termination", "Action history"],
+              rows.map(quarantineRow))
+      + `<div class="card"><h2>Administrator commands</h2><p>Run from the checkout. Use the active log directory and the original quarantine alert ID for release or termination.</p>
+        ${containmentCommands.map(([label, command]) => `<p>${esc(label)}</p><pre>${esc(command)}</pre>`).join("")}</div>`;
+  },
   async sandbox() {
     const {rows, error} = await api("sandbox");
     S.rows = rows;
@@ -119,10 +166,47 @@ async function render() {
 function fill(sel, vals, all) { const el = $(sel), cur = el.value; if (el.dataset.k === vals.join()) return; el.dataset.k = vals.join();
   el.innerHTML = `<option value="">${all}</option>` + vals.map(v => `<option>${esc(v)}</option>`).join(""); el.value = vals.includes(cur) ? cur : ""; }
 function schedule() { clearInterval(S.timer); const n = +$("#every").value; if (n) S.timer = setInterval(render, n); }
-function show(obj) { $("#json").textContent = JSON.stringify(obj, null, 2); $("#dlg").showModal(); }
+function show(obj) {
+  $("#containment-detail").hidden = true;
+  $("#json").hidden = false;
+  $("#json").textContent = JSON.stringify(obj, null, 2);
+  $("#dlg").showModal();
+}
+
+async function showContainment(alertId) {
+  const {rows} = await api("quarantine", {alert: alertId});
+  const row = rows[0];
+  $("#json").hidden = true;
+  const detail = $("#containment-detail");
+  detail.hidden = false;
+  detail.innerHTML = `<h2>Administrator action history</h2><p>Alert <span class="mono">${esc(alertId)}</span></p>`;
+  if (!row) {
+    detail.insertAdjacentHTML("beforeend", '<p class="note">Case outside the loaded journal window.</p>');
+  } else {
+    const ruleIds = (row.alert?.rules || []).map(rule => rule.id).join(", ");
+    const alert = row.alert_available
+      ? `<p><strong>Security alert</strong> ${esc(row.reason ?? "No alert explanation recorded")}${ruleIds ? ` · Rules ${esc(ruleIds)}` : ""}</p>`
+      : '<p class="note">Associated alert details are unavailable in the loaded alert log.</p>';
+    const actions = row.history.map(action => `<tr>
+      <td>${esc(timeLabel(action))}</td><td>${esc(action.action)}</td><td>${esc(actionOutcome(action))}</td>
+      <td>${esc(action.actor_uid ?? "—")}</td><td>${esc(action.actor_euid ?? "—")}</td>
+      <td>${esc(action.actor_login_uid ?? "—")}</td><td>${esc(action.signal ?? "—")}</td>
+      <td class="mono">${esc(action.request_id ?? "—")}</td></tr>`);
+    detail.insertAdjacentHTML("beforeend", alert + table(
+      ["Time", "Action", "Outcome", "UID", "Effective UID", "Login UID", "Signal", "Request ID"], actions));
+  }
+  if (!$("#dlg").open) $("#dlg").showModal();
+}
 
 $("#tabs").onclick = e => { const t = e.target.dataset.tab; if (!t) return; S.tab = t; [...$("#tabs").children].forEach(b => b.classList.toggle("on", b === e.target)); render(); };
 $("#view").onclick = async e => {
+  const containment = e.target.closest("a[data-containment]");
+  if (containment) {
+    e.preventDefault();
+    try { await showContainment(containment.dataset.containment); }
+    catch (error) { show({error: error.message}); }
+    return;
+  }
   const a = e.target.closest("a[data-ev]");
   if (a) { e.preventDefault(); const r = await api("events", {run: a.dataset.run, id: a.dataset.ev}); return show(r.length ? r[0].r : {note: "Evidence event not in the loaded window"}); }
   const tr = e.target.closest("tr[data-i]"); if (tr) { const x = S.rows[+tr.dataset.i]; show(x.r || x); }

@@ -245,6 +245,9 @@ if(BUILD_TESTING)
     add_test(NAME network_dashboard COMMAND Python3::Interpreter -B
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_network_dashboard.py"
              "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
+    add_test(NAME quarantine_dashboard COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_quarantine_dashboard.py"
+             "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
     add_executable(test_containment tests/unit_tests/test_containment.c)
     target_compile_options(test_containment PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
     target_link_libraries(test_containment PRIVATE monitor_containment monitor_logging)

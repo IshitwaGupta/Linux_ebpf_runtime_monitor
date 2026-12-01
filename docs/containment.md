@@ -11,6 +11,10 @@ Containment is a local administrator action against one alert ID. The collector 
 
 The default log directory is `logs/` under the checkout. The normal `bin/monitor status` still reports the managed systemd service. Keep the control directory owner-only and use the same journal for all actions on its alerts. A hold survives daemon exit. Release and termination use the journal identity, so they still work if the alert file has been rotated.
 
+The read-only **Quarantine** dashboard tab shows the most recent cases from the containment journal, enriched with the matching security alert when it remains in the loaded alert log. Open **View history** for administrator UIDs, timestamps, and individual action outcomes. The last recorded state reflects journal entries, including accepted signals and pending intents. Run `sudo bin/monitor containment status --alert "$ALERT_ID" --log-dir "$LOG_DIR"` for a current process observation. Run an action from the table above with `sudo` and `--approve` only when you intend to approve it. Use the original quarantine alert ID for release or termination.
+
+For a daemon built outside `build/`, pass its path with `sudo env MONITOR_DAEMON=/absolute/path/to/runtime-monitor bin/monitor …`.
+
 ### Identity and eligibility
 
 New alerts may include a top-level `containment_identity` object with `boot_id` and `start_ticks`. Use `process.tgid` with both values. `process.start_ns` still records the BPF monotonic process start. `start_ticks` is field 22 of procfs `stat`, in `_SC_CLK_TCK` units on the boot clock. Capture requires a valid BPF generation and a whole procfs start tick before the event. The daemon samples both clocks before collection to bound the event's boot time conservatively across suspend. Recent process starts can lack proof, especially after suspend during a daemon run. Alerts without proof, including historical alerts, are unavailable for quarantine. [Linux procfs start-time conversion](https://raw.githubusercontent.com/torvalds/linux/master/fs/proc/array.c) · [Linux PID allocation and process start ordering](https://raw.githubusercontent.com/torvalds/linux/master/kernel/fork.c)

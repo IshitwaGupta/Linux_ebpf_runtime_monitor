@@ -41,14 +41,14 @@ while True:
 """
 
 
-def get(port, token=None, path="/api/summary"):
+def get(port, token=None, path="/api/summary", method="GET"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         headers = {}
         if token is not None:
             encoded = base64.b64encode(f"monitor:{token}".encode()).decode()
             headers["Authorization"] = "Basic " + encoded
-        connection.request("GET", path, headers=headers)
+        connection.request(method, path, headers=headers)
         response = connection.getresponse()
         return response.status, response.read()
     finally:
@@ -119,6 +119,29 @@ def check(work, port):
                 assert status == 200 and json.loads(body)["rows"] == [
                     {"session_id": "fixture", "status": "complete", "output": "PASS fixture"}
                 ]
+
+                path = "/api/quarantine"
+                journal = directory / "quarantine.jsonl"
+                assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+                assert get(port, path=path)[0] == 401
+                status, body = get(port, token, path)
+                assert status == 200 and json.loads(body)["rows"] == []
+                assert get(port, token, path, method="POST")[0] == 405
+                identity = {"boot_id": "00000000-0000-4000-8000-000000000001", "start_ticks": 123}
+                alert_id = "0123456789abcdef:1"
+                append(directory / "alerts.jsonl", {"alert_id": alert_id, "process": {"tgid": 4242, "comm": "fixture"},
+                                                    "containment_identity": identity, "severity": "HIGH", "score": 70})
+                audit = {"schema_version": 1, "alert_id": alert_id, "action": "quarantine",
+                         "request_id": "0000000000000001", "tgid": 4242, **identity}
+                append(journal, {**audit, "stage": "intent"})
+                status, body = get(port, token, path)
+                assert status == 200 and json.loads(body)["rows"][0]["recorded_state"] == "stop_pending"
+                append(journal, {**audit, "stage": "signal_sent"})
+                status, body = get(port, token, path + "?alert=" + alert_id)
+                row = json.loads(body)["rows"][0]
+                assert status == 200 and row["recorded_state"] == "stop_requested"
+                assert row["comm"] == "fixture" and row["score"] == 70
+                assert [entry["stage"] for entry in row["history"]] == ["signal_sent", "intent"]
 
                 duplicate = subprocess.run(args, capture_output=True, text=True, timeout=3)
                 assert duplicate.returncode != 0 and "already running" in duplicate.stderr
