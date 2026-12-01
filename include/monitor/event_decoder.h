@@ -34,4 +34,4 @@ const char *mon_event_name(mon_u16 event_type);
 const char *mon_decode_status_name(enum mon_decode_status status);
 const char *mon_credential_name(mon_u32 operation);
 
-#endif
+#endif /* MON_EVENT_DECODER_H */

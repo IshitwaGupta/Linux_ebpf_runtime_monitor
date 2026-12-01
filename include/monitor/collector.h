@@ -2,9 +2,10 @@
 #define MON_COLLECTOR_H
 
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 
-#include "event_decoder.h"
+#include "monitor/event_decoder.h"
 
 struct ring_buffer;
 struct mon_event_processor;
@@ -33,4 +34,4 @@ int mon_collector_drain(struct mon_collector *collector);
 void mon_collector_report(const struct mon_collector *collector);
 void mon_collector_close(struct mon_collector *collector);
 
-#endif
+#endif /* MON_COLLECTOR_H */

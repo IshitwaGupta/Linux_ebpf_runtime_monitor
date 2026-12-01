@@ -1,11 +1,11 @@
-#include "terminal.h"
+#include "monitor/terminal.h"
 
 #include <arpa/inet.h>
 #include <stdbool.h>
 #include <inttypes.h>
 #include <string.h>
 
-#include "event_processor.h"
+#include "monitor/event_processor.h"
 
 static void print_quoted(FILE *stream, const char *value, size_t length)
 {

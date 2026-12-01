@@ -4,7 +4,7 @@
 
 #include <bpf/libbpf.h>
 
-#include "loader.h"
+#include "monitor/loader.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \

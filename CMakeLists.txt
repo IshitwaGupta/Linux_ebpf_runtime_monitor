@@ -90,7 +90,7 @@ add_library(monitor_userspace STATIC
     src/process_tracker.c
     src/terminal.c
 )
-target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}")
 target_include_directories(monitor_userspace SYSTEM PRIVATE "${UTHASH_INCLUDE_DIR}")
 target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
 
@@ -109,11 +109,12 @@ if(BUILD_TESTING)
     find_program(LLVM_READELF NAMES llvm-readelf REQUIRED)
 
     add_executable(test_event_abi tests/unit_tests/test_event_abi.c)
+    add_executable(test_monitor_headers tests/unit_tests/test_monitor_headers.c)
     add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
     add_executable(test_process_tracker tests/unit_tests/test_process_tracker.c)
     add_executable(test_event_processor tests/unit_tests/test_event_processor.c)
     add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
-    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_process_tracker test_event_processor test_bpf_object)
+    foreach(test_target IN ITEMS test_event_abi test_monitor_headers test_event_decoder test_process_tracker test_event_processor test_bpf_object)
         target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
     endforeach()
@@ -124,6 +125,7 @@ if(BUILD_TESTING)
     add_dependencies(test_bpf_object monitor_bpf)
 
     add_test(NAME event_abi COMMAND test_event_abi)
+    add_test(NAME monitor_headers COMMAND test_monitor_headers)
     add_test(NAME event_decoder COMMAND test_event_decoder)
     add_test(NAME process_tracker COMMAND test_process_tracker)
     add_test(NAME event_processor COMMAND test_event_processor)

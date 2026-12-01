@@ -2,8 +2,9 @@
 #define MON_PROCESS_TRACKER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
-#include "event_decoder.h"
+#include "monitor/event_decoder.h"
 
 struct mon_process_tracker;
 
@@ -67,4 +68,4 @@ size_t mon_process_tracker_children(struct mon_process_tracker *tracker, struct 
                                     struct mon_process_id *children, size_t capacity);
 size_t mon_process_tracker_count(const struct mon_process_tracker *tracker);
 
-#endif
+#endif /* MON_PROCESS_TRACKER_H */

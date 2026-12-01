@@ -1,4 +1,4 @@
-#include "loader.h"
+#include "monitor/loader.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -8,7 +8,7 @@
 
 #include <bpf/libbpf.h>
 
-#include "event_decoder.h"
+#include "monitor/event_decoder.h"
 
 static const struct program_spec {
     const char *section;
