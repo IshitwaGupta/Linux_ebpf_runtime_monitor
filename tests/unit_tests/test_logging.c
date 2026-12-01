@@ -101,6 +101,34 @@ static int serialization(void)
     return 0;
 }
 
+static int build_child(struct mon_json_record *child, size_t index, const void *context)
+{
+    const size_t *fail_at = context;
+    int result = mon_json_add_uint(child, "index", index);
+    return !result && index == *fail_at ? -EIO : result;
+}
+
+static int nested_serialization(void)
+{
+    struct mon_json_record *record = NULL;
+    CHECK(mon_json_record_create(&record, 1) == 0);
+    const size_t fail_first = 0, fail_second = 1, no_failure = SIZE_MAX;
+    CHECK(mon_json_add_object(record, "object", build_child, &fail_first) == -EIO);
+    CHECK(mon_json_add_object_array(record, "items", 2, build_child, &fail_second) == -EIO);
+    CHECK(mon_json_add_object(record, "object", build_child, &no_failure) == 0);
+    CHECK(mon_json_add_object_array(record, "items", 2, build_child, &no_failure) == 0);
+    CHECK(mon_json_add_object_array(record, "items", 2, build_child, &no_failure) == -EEXIST);
+    CHECK(mon_json_add_object_array(record, "empty", 0, build_child, &fail_first) == 0);
+    const char *text;
+    size_t size;
+    CHECK(mon_json_serialize(record, &text, &size) == 0);
+    const char expected[] = "{\"schema_version\":1,\"object\":{\"index\":0},"
+                            "\"items\":[{\"index\":0},{\"index\":1}],\"empty\":[]}";
+    CHECK(size == sizeof(expected) - 1 && strcmp(text, expected) == 0);
+    mon_json_record_destroy(record);
+    return 0;
+}
+
 static int file_lifecycle(const char *path)
 {
     struct mon_jsonl *file = NULL, *second = NULL;
@@ -262,7 +290,7 @@ static int event_and_alert_outputs(const char *directory, const char *event_path
 
 int main(void)
 {
-    if (serialization())
+    if (serialization() || nested_serialization())
         return 1;
     char directory[] = "/tmp/monitor-logging.XXXXXX";
     CHECK(mkdtemp(directory));

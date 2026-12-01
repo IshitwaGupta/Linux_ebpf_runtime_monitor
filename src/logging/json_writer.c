@@ -142,6 +142,53 @@ int mon_json_add_null(struct mon_json_record *record, const char *key)
     return add_value(record, key, NULL);
 }
 
+int mon_json_add_object(struct mon_json_record *record, const char *key,
+                        mon_json_object_builder build, const void *context)
+{
+    if (!record || !key || !build)
+        return -EINVAL;
+    struct mon_json_record child = {.object = json_object_new_object()};
+    if (!child.object)
+        return -ENOMEM;
+    int result = build(&child, 0, context);
+    if (!result)
+        return add_value(record, key, child.object);
+    json_object_put(child.object);
+    return result;
+}
+
+int mon_json_add_object_array(struct mon_json_record *record, const char *key, size_t count,
+                              mon_json_object_builder build, const void *context)
+{
+    if (!record || !key || !build)
+        return -EINVAL;
+    if (count > INT_MAX)
+        return -E2BIG;
+    struct json_object *array = json_object_new_array_ext((int)count);
+    if (!array)
+        return -ENOMEM;
+
+    int result = 0;
+    for (size_t i = 0; i < count; ++i) {
+        struct mon_json_record child = {.object = json_object_new_object()};
+        if (!child.object) {
+            result = -ENOMEM;
+            break;
+        }
+        result = build(&child, i, context);
+        if (!result && json_object_array_add(array, child.object) < 0)
+            result = -ENOMEM;
+        if (result) {
+            json_object_put(child.object);
+            break;
+        }
+    }
+    if (!result)
+        return add_value(record, key, array);
+    json_object_put(array);
+    return result;
+}
+
 int mon_json_serialize(const struct mon_json_record *record, const char **text, size_t *size)
 {
     if (!record || !text || !size)

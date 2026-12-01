@@ -48,9 +48,12 @@ static void print_process(FILE *stream, const struct mon_alert_process *process)
 
 int mon_alert_print(FILE *stream, const struct mon_alert *alert)
 {
-    if (!stream || !alert || !alert->id.run_id || !alert->id.sequence ||
-        !mon_alert_details_valid(&alert->details))
+    if (!stream || !alert || !mon_alert_details_valid(&alert->details))
         return -EINVAL;
+    char id[MON_ALERT_ID_BYTES];
+    int result = mon_alert_id_format(id, sizeof(id), alert->id);
+    if (result)
+        return result;
     const struct mon_alert_details *details = &alert->details;
     char utc[32];
     if (details->wall_time_known) {
@@ -62,10 +65,9 @@ int mon_alert_print(FILE *stream, const struct mon_alert *alert)
             return -EOVERFLOW;
     }
 
-    fprintf(stream, "ALERT severity=%s id=%016" PRIx64 ":%" PRIu64 " score=%" PRIu32
+    fprintf(stream, "ALERT severity=%s id=%s score=%" PRIu32
                     " emitted_monotonic_ns=%" PRIu64,
-            mon_alert_severity_name(details->severity), alert->id.run_id, alert->id.sequence,
-            details->score, alert->emitted_monotonic_ns);
+            mon_alert_severity_name(details->severity), id, details->score, alert->emitted_monotonic_ns);
     if (details->wall_time_known)
         fprintf(stream, " wall_time=%s.%09" PRIu64 "Z", utc, details->wall_time_unix_ns % NS_PER_SECOND);
     else

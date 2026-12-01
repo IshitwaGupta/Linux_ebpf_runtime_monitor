@@ -9,6 +9,7 @@
 #define MON_ALERT_MAX_EVIDENCE 16u
 #define MON_ALERT_RULE_ID_BYTES 64u
 #define MON_ALERT_FINDING_KEY_BYTES 128u
+#define MON_ALERT_ID_BYTES 38u /* 16 hex digits, colon, up to 20 decimal digits, NUL. */
 
 enum mon_alert_severity {
     MON_ALERT_LOW,
@@ -78,5 +79,7 @@ struct mon_alert {
 const char *mon_alert_severity_name(enum mon_alert_severity severity);
 const char *mon_alert_observation_name(enum mon_alert_observation observation);
 bool mon_alert_details_valid(const struct mon_alert_details *details);
+/* Writes the canonical terminal and JSON identifier. Returns zero or a negative errno. */
+int mon_alert_id_format(char *text, size_t size, struct mon_alert_id id);
 
 #endif

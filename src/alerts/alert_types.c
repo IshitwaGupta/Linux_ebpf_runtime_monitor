@@ -1,6 +1,19 @@
 #include "alert_types.h"
 
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
+
+int mon_alert_id_format(char *text, size_t size, struct mon_alert_id id)
+{
+    if (!text || !id.run_id || !id.sequence)
+        return -EINVAL;
+    if (size < MON_ALERT_ID_BYTES)
+        return -ENOSPC;
+    int length = snprintf(text, size, "%016" PRIx64 ":%" PRIu64, id.run_id, id.sequence);
+    return length < 0 ? -EIO : 0;
+}
 
 const char *mon_alert_severity_name(enum mon_alert_severity severity)
 {

@@ -1,6 +1,6 @@
 # Persistent JSONL logging
 
-Use `mon_json_record_create` to start a record with a positive `schema_version`. The JSON schema version is independent of the BPF wire schema version. Add named scalar values through the `mon_json_add_*` functions. Keys must be UTF-8 and unique within a record. The text API checks UTF-8 and accepts a byte length, including embedded NUL. The bytes API writes reversible lowercase hex for opaque input, including non-UTF-8 Linux path bytes. Future mappings should give opaque fields explicit encoding names such as `path_hex`. json-c performs JSON escaping and compact serialization. The returned serialization belongs to the record. Destroy the record after the caller has finished using it.
+Use `mon_json_record_create` to start a record with a positive `schema_version`. The JSON schema version is independent of the BPF wire schema version. Add named scalar values, child objects, or arrays of objects through the `mon_json_add_*` functions. Object builders receive a borrowed child and return zero or a negative errno. They must finish using the child before returning. A failed builder leaves the enclosing field absent. Keys must be UTF-8 and unique within a record. The text API checks UTF-8 and accepts a byte length, including embedded NUL. The bytes API writes reversible lowercase hex for opaque input, including non-UTF-8 Linux path bytes. Give opaque fields explicit encoding names such as `path_hex`. json-c performs JSON escaping and compact serialization. The returned serialization belongs to the record. Destroy the record after the caller has finished using it.
 
 ## Event and alert outputs
 
@@ -16,6 +16,21 @@ Pass a maximum file size to `mon_jsonl_open`. Each successful append writes an o
 
 Use a deployment-defined cap for each active file, for example 16 MiB. When an append would cross a stream's cap, it returns `-EFBIG` and leaves the file intact. Rotation is manual for the prototype. Stop the daemon so both handles are closed, rename each full file to a single owner-only archive in the same directory, and restart. Keep at most one archive per stream by expiring the previous archive before rotation. Surface errors to the operator and retain the unwritten record only according to the application's bounded retry policy. With two streams, two active files and two archives at 16 MiB each cap normal retained data at 64 MiB.
 
+## Structured alert records
+
+`src/logging/alert_logger.h` provides `mon_alert_to_json` for callers that need a JSON record and `mon_log_structured_alert` for a direct append to `alerts.jsonl`. Dispatch only the output of `MON_ALERT_EMITTED`. Duplicate and capacity results leave the alert output buffer untouched. The caller owns records returned by `mon_alert_to_json` and must destroy them. `mon_log_structured_alert` releases its temporary record and propagates serialization and append errors.
+
+| Field | Alert schema version 1 |
+| --- | --- |
+| `schema_version`, `alert_id`, `run_id` | Version `1`, canonical alert ID (`16 lowercase hex digits:decimal sequence`, identical to terminal output), and its 16-character run ID prefix. |
+| `emitted_monotonic_ns`, `wall_time_unix_ns` | Monotonic emission timestamp and optional Unix wall time in nanoseconds. Missing wall time is `null`. |
+| `severity`, `score`, `explanation` | Uppercase severity and unsigned score supplied by the detector, plus the detection explanation. |
+| `rules` | Array of rule objects with `id` and optional `name` and `description`. |
+| `process` | `null` or an object with host `tgid`, optional `start_ns`, `comm`, `executable`, and `parent`. The parent object has `tgid` and optional `start_ns`. Start times are in monotonic nanoseconds. |
+| `evidence` | Array of objects with `event_id`, `phase` (`attempt`, `outcome`, or `unknown`), and `outcome` (`success`, `failure`, or `unknown`). An attempt always has an unknown outcome. The enclosing `run_id` scopes each evidence ID. |
+
+For non-UTF-8 text, the corresponding `<field>_hex` key carries the original bytes in lowercase hex. Use a lossless integer reader for timestamps and event IDs.
+
 ## Standalone tests
 
 ```bash
@@ -30,6 +45,22 @@ valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --t
 ```
 
 The test exits zero on success. It uses synthetic records and private temporary directories. It compares persisted event and alert lines byte-for-byte with expected JSON, checks file separation and append across reopen, and verifies that partial initialization releases the first stream lock. The linker wrappers inject an interrupted write, a partial write followed by disk-full, and failed flush and close calls. The test also checks file preservation, permissions, path exclusions, and size limits.
+
+Build and run the combined alert pipeline test from the repository root.
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -Isrc/alerts -Isrc/logging \
+  $(pkg-config --cflags json-c) src/alerts/alert_types.c src/alerts/alert_manager.c \
+  src/alerts/alert_formatter.c src/logging/json_writer.c src/logging/jsonl_writer.c \
+  src/logging/alert_logger.c tests/unit_tests/test_alert_logging.c \
+  $(pkg-config --libs json-c) -o build/logging-review/test_alert_logging
+build/logging-review/test_alert_logging
+valgrind --vgdb=no --leak-check=full --show-leak-kinds=all \
+  --errors-for-leak-kinds=all --track-fds=yes --error-exitcode=99 \
+  build/logging-review/test_alert_logging
+```
+
+The test uses synthetic findings and checks the full JSONL records and matching terminal IDs. Nine duplicate submissions and one capacity-throttled submission produce zero additional terminal or JSONL lines. It also checks invalid alert IDs and append errors.
 
 ## CMake handoff for Japtej
 
@@ -57,4 +88,17 @@ target_link_options(test_logging PRIVATE
 add_test(NAME logging COMMAND test_logging)
 ```
 
-Link `runtime-monitor` against `monitor_logging`. Open the sinks at startup before BPF attachment. Build the event and alert records from the agreed normalized event and structured alert interfaces, and document each format's version and field mappings. Preserve field validity and attempt/outcome semantics. Report append errors through the daemon's output diagnostics and close the sinks after the final collector drain, propagating flush and close errors. The existing wire schema and `mon_enriched_event` wrapper are present. The agreed normalized event and structured alert headers are pending, so the sinks currently accept caller-built records and the daemon has yet to write either stream.
+After defining both `monitor_logging` and `monitor_alerts`, wire the adapter and its test.
+
+```cmake
+target_sources(monitor_logging PRIVATE src/logging/alert_logger.c)
+target_link_libraries(monitor_logging PUBLIC monitor_alerts)
+if(BUILD_TESTING)
+    add_executable(test_alert_logging tests/unit_tests/test_alert_logging.c)
+    target_link_libraries(test_alert_logging PRIVATE monitor_logging)
+    target_compile_options(test_alert_logging PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+    add_test(NAME alert_logging COMMAND test_alert_logging)
+endif()
+```
+
+Link `runtime-monitor` against `monitor_logging`. Open the sinks at startup before BPF attachment and close them after the final collector drain. Preserve field validity and attempt/outcome semantics. Surface append, flush, and close errors. The remaining dependencies are the agreed normalized event and detection-result headers, their adapters to the event schema and `mon_alert_details`, and daemon dispatch and lifecycle wiring.
