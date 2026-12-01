@@ -1,6 +1,6 @@
 #include "event_logger.h"
 
-#include "event_processor.h"
+#include "monitor/event_processor.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

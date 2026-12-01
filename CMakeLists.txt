@@ -90,30 +90,53 @@ add_library(monitor_userspace STATIC
     src/process_tracker.c
     src/terminal.c
 )
-target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(monitor_userspace PUBLIC "${shared_include_dir}")
 target_include_directories(monitor_userspace SYSTEM PRIVATE "${UTHASH_INCLUDE_DIR}")
 target_link_libraries(monitor_userspace PUBLIC PkgConfig::LIBBPF)
+
+pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c>=0.15)
+
+add_library(monitor_alerts STATIC
+    src/alerts/alert_types.c
+    src/alerts/alert_manager.c
+    src/alerts/alert_formatter.c
+    src/alerts/finding_adapter.c
+)
+target_include_directories(monitor_alerts PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/alerts")
+target_link_libraries(monitor_alerts PUBLIC monitor_userspace)
+
+add_library(monitor_logging STATIC
+    src/logging/json_writer.c
+    src/logging/jsonl_writer.c
+    src/logging/event_logger.c
+    src/logging/alert_logger.c
+    src/logging/logger_adapter.c
+)
+target_include_directories(monitor_logging PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/logging")
+target_link_libraries(monitor_logging PUBLIC monitor_alerts PRIVATE PkgConfig::JSONC)
 
 add_executable(runtime-monitor src/main.c)
 target_link_libraries(runtime-monitor PRIVATE monitor_userspace)
 target_compile_definitions(runtime-monitor PRIVATE MON_DEFAULT_BPF_OBJECT="${linked_bpf_object}")
 add_dependencies(runtime-monitor monitor_bpf)
 
-foreach(target IN ITEMS monitor_userspace runtime-monitor)
+foreach(target IN ITEMS monitor_userspace monitor_alerts monitor_logging runtime-monitor)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
 endforeach()
 
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     find_program(BASH_EXECUTABLE NAMES bash REQUIRED)
     find_program(LLVM_READELF NAMES llvm-readelf REQUIRED)
 
     add_executable(test_event_abi tests/unit_tests/test_event_abi.c)
+    add_executable(test_monitor_headers tests/unit_tests/test_monitor_headers.c)
     add_executable(test_event_decoder tests/unit_tests/test_event_decoder.c)
     add_executable(test_process_tracker tests/unit_tests/test_process_tracker.c)
     add_executable(test_event_processor tests/unit_tests/test_event_processor.c)
     add_executable(test_bpf_object tests/bpf_tests/test_bpf_object.c)
-    foreach(test_target IN ITEMS test_event_abi test_event_decoder test_process_tracker test_event_processor test_bpf_object)
+    foreach(test_target IN ITEMS test_event_abi test_monitor_headers test_event_decoder test_process_tracker test_event_processor test_bpf_object)
         target_include_directories(${test_target} PRIVATE "${shared_include_dir}")
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
     endforeach()
@@ -124,6 +147,7 @@ if(BUILD_TESTING)
     add_dependencies(test_bpf_object monitor_bpf)
 
     add_test(NAME event_abi COMMAND test_event_abi)
+    add_test(NAME monitor_headers COMMAND test_monitor_headers)
     add_test(NAME event_decoder COMMAND test_event_decoder)
     add_test(NAME process_tracker COMMAND test_process_tracker)
     add_test(NAME event_processor COMMAND test_event_processor)
@@ -139,4 +163,17 @@ if(BUILD_TESTING)
     add_test(NAME bpf_map_relocations
              COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bpf_tests/check_linked_maps.sh"
                      "${LLVM_READELF}" "${linked_bpf_object}")
+
+    foreach(suite IN ITEMS alerts logging alert_logging event_logging interface_adapters)
+        add_executable(test_${suite} tests/unit_tests/test_${suite}.c)
+        target_compile_options(test_${suite} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+        target_link_libraries(test_${suite} PRIVATE monitor_logging)
+    endforeach()
+    target_link_options(test_logging PRIVATE "LINKER:--wrap=write" "LINKER:--wrap=fsync" "LINKER:--wrap=close")
+    add_test(NAME alerts COMMAND test_alerts)
+    add_test(NAME logging COMMAND test_logging)
+    add_test(NAME alert_logging COMMAND test_alert_logging)
+    add_test(NAME event_logging COMMAND Python3::Interpreter
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_tests/test_event_logging.py" $<TARGET_FILE:test_event_logging>)
+    add_test(NAME interface_adapters COMMAND test_interface_adapters)
 endif()

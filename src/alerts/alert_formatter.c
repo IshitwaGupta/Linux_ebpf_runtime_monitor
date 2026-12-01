@@ -46,7 +46,7 @@ static void print_process(FILE *stream, const struct mon_alert_process *process)
     }
 }
 
-int mon_alert_print(FILE *stream, const struct mon_alert *alert)
+int mon_alert_print(FILE *stream, const struct mon_dispatched_alert *alert)
 {
     if (!stream || !alert || !mon_alert_details_valid(&alert->details))
         return -EINVAL;

@@ -83,7 +83,7 @@ static int add_process(struct mon_json_record *record, size_t index, const void 
     return result;
 }
 
-int mon_alert_to_json(struct mon_json_record **out, const struct mon_alert *alert)
+int mon_alert_to_json(struct mon_json_record **out, const struct mon_dispatched_alert *alert)
 {
     if (!out || *out || !alert || !mon_alert_details_valid(&alert->details))
         return -EINVAL;
@@ -126,7 +126,7 @@ int mon_alert_to_json(struct mon_json_record **out, const struct mon_alert *aler
     return 0;
 }
 
-int mon_log_structured_alert(struct mon_log_outputs *outputs, const struct mon_alert *alert)
+int mon_log_structured_alert(struct mon_log_outputs *outputs, const struct mon_dispatched_alert *alert)
 {
     if (!outputs)
         return -EINVAL;

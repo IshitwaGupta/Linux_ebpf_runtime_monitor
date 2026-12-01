@@ -1,4 +1,4 @@
-#include "collector.h"
+#include "monitor/collector.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -7,8 +7,8 @@
 
 #include <bpf/libbpf.h>
 
-#include "event_processor.h"
-#include "terminal.h"
+#include "monitor/event_processor.h"
+#include "monitor/terminal.h"
 
 int mon_collector_record(void *context, void *data, size_t size)
 {

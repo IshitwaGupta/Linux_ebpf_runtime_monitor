@@ -53,7 +53,7 @@ bool mon_alert_details_valid(const struct mon_alert_details *details)
 {
     if (!details || !mon_alert_severity_name(details->severity) ||
         !details->rule_count || details->rule_count > MON_ALERT_MAX_RULES ||
-        !details->evidence_count || details->evidence_count > MON_ALERT_MAX_EVIDENCE ||
+        !details->evidence_count || details->evidence_count > MON_DISPATCH_MAX_EVIDENCE ||
         !details->explanation[0] || !memchr(details->explanation, '\0', sizeof(details->explanation)) ||
         !memchr(details->finding_key, '\0', sizeof(details->finding_key)) ||
         !valid_process(&details->process))

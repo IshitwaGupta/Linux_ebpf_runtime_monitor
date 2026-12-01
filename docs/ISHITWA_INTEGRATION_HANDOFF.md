@@ -4,7 +4,7 @@
 
 | Files | Public API and role |
 | --- | --- |
-| `src/alerts/alert_types.c`, `src/alerts/alert_types.h` | `struct mon_alert_details`, `struct mon_alert`, `mon_alert_details_valid`, `mon_alert_severity_name`, `mon_alert_observation_name`, and `mon_alert_id_format` define and validate a structured finding and its canonical ID. |
+| `src/alerts/alert_types.c`, `src/alerts/alert_types.h` | `struct mon_alert_details`, `struct mon_dispatched_alert`, `mon_alert_details_valid`, `mon_alert_severity_name`, `mon_alert_observation_name`, and `mon_alert_id_format` define and validate a structured finding and its canonical ID. |
 | `src/alerts/alert_manager.c`, `src/alerts/alert_manager.h` | `mon_alert_manager_create`, `mon_alert_manager_submit`, and `mon_alert_manager_destroy` manage bounded deduplication and throttling. Output is caller-owned and populated only on `MON_ALERT_EMITTED`. See [alert policy](alerts.md#identifiers-and-throttling). |
 | `src/alerts/alert_formatter.c`, `src/alerts/alert_formatter.h` | `mon_alert_print(stream, &alert)` writes one escaped terminal line. The caller owns and flushes the stream. |
 | `src/logging/json_writer.c`, `src/logging/json_writer.h` | `mon_json_record_create`, `mon_json_add_*`, `mon_json_serialize`, and `mon_json_record_destroy` build versioned JSON records with json-c. Serialize returns a borrowed buffer. Builders can add child objects and arrays of objects. |
@@ -39,52 +39,36 @@ Each record has `schema_version`, `run_id`, `event_id`, `timestamp_monotonic_ns`
 
 Join an alert reference on `(alert.run_id, evidence.event_id)` to `(event.run_id, event.event_id)`. Run IDs use 16 lowercase hex digits in both streams. Alert IDs add the manager’s decimal sequence after `:`. Use lossless integer readers for event IDs and timestamps. The alert evidence schema represents fork and exit observations with `phase=unknown` and `outcome=unknown`. The event record retains its `observation` phase. Persist events before emitting alerts that reference them. Retain the relevant event and alert archives together when evidence resolution across rotation matters.
 
-## CMake additions for Japtej
+## Public-header compatibility review
 
-Add after defining `monitor_userspace` and `runtime-monitor`. The repository already enables strict C11 and discovers `PkgConfig`. The JSON writer requires json-c 0.15 or newer. The event pipeline test uses Python 3’s standard library.
+The relocated telemetry headers are under `include/monitor/`. Consumers include `monitor/event_processor.h` and use the project `include/` directory as the root. The canonical wire ABI and `mon_enriched_event` layout are unchanged.
 
-```cmake
-pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c>=0.15)
+`monitor/monitor.h` includes the six telemetry and terminal headers, plus `rules.h`, `detector.h`, `logger.h`, and `config.h`. The rules, detector, and daemon configuration headers declare the teammate-side contracts. The logger adapter implements the existing public `mon_logger_config_defaults`, `mon_logger_log_event`, `mon_logger_flush`, `mon_logger_get_stats`, and `mon_logger_close` declarations.
 
-add_library(monitor_alerts STATIC
-    src/alerts/alert_types.c
-    src/alerts/alert_manager.c
-    src/alerts/alert_formatter.c)
-target_include_directories(monitor_alerts PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/alerts")
-target_compile_options(monitor_alerts PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+- `src/alerts/finding_adapter.h` and `finding_adapter.c` expose `mon_finding_to_alert_details`. It maps the current public detector result to the payload accepted by the existing alert manager. It keeps the finding's severity and score, deduplicates rule and evidence IDs, resolves optional rule metadata through the caller's lookup, and carries process generation and immediate parent context. The trigger is retained as evidence when absent from the list. A finding that cannot fit the bounded output returns an error. A separately reported ancestor remains distinct from the immediate parent.
+- Evidence semantics come from a retained validated event, or from the optional immutable evidence lookup for an expired event. If both are unavailable, the original processor ID is retained with unknown semantics. The daemon can supply wall time separately. The alert manager assigns the delivery ID and monotonic emission timestamp.
+- `src/logging/logger_adapter.h` and `logger_adapter.c` implement the compatible public logger defaults, event logging, flush, statistics, and close APIs. The provisional `mon_logger_open_for_run` adds the required run ID. `mon_logger_log_dispatched_alert` accepts the manager's output and checks that its run ID matches. The adapter reuses the JSON builders and JSONL writer, supports independently enabled paths and per-sink flush, and checks owner-only directories and file permissions. It requires a nonzero file cap and mode `0600`. Rotation remains manual. Automatic rotation requests are rejected explicitly.
+- CMake registers `monitor_alerts`, `monitor_logging`, the public-header test, and the alert, logging, evidence-linkage and adapter tests. Daemon dispatch and startup remain separate integration work.
 
-add_library(monitor_logging STATIC
-    src/logging/json_writer.c
-    src/logging/jsonl_writer.c
-    src/logging/alert_logger.c
-    src/logging/event_logger.c)
-target_include_directories(monitor_logging PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/logging")
-target_link_libraries(monitor_logging PUBLIC monitor_alerts monitor_userspace PRIVATE PkgConfig::JSONC)
-target_compile_options(monitor_logging PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-target_link_libraries(runtime-monitor PRIVATE monitor_logging)
-
-if(BUILD_TESTING)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_executable(test_alerts tests/unit_tests/test_alerts.c)
-    add_executable(test_logging tests/unit_tests/test_logging.c)
-    add_executable(test_alert_logging tests/unit_tests/test_alert_logging.c)
-    add_executable(test_event_logging tests/unit_tests/test_event_logging.c)
-    foreach(test_target IN ITEMS test_alerts test_logging test_alert_logging test_event_logging)
-        target_compile_options(${test_target} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-    endforeach()
-    target_link_libraries(test_alerts PRIVATE monitor_alerts)
-    target_link_libraries(test_logging PRIVATE monitor_logging)
-    target_link_libraries(test_alert_logging PRIVATE monitor_logging)
-    target_link_libraries(test_event_logging PRIVATE monitor_logging)
-    target_link_options(test_logging PRIVATE
-        "LINKER:--wrap=write" "LINKER:--wrap=fsync" "LINKER:--wrap=close")
-    add_test(NAME alerts COMMAND test_alerts)
-    add_test(NAME logging COMMAND test_logging)
-    add_test(NAME alert_logging COMMAND test_alert_logging)
-    add_test(NAME event_logging COMMAND Python3::Interpreter
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_tests/test_event_logging.py" $<TARGET_FILE:test_event_logging>)
-endif()
+```c
+int mon_finding_to_alert_details(struct mon_alert_details *out,
+                                 const struct mon_alert *finding,
+                                 const struct mon_finding_sources *sources);
+int mon_logger_open_for_run(struct mon_logger **out,
+                            const struct mon_logger_config *config, uint64_t run_id);
+int mon_logger_log_dispatched_alert(struct mon_logger *logger,
+                                    const struct mon_dispatched_alert *alert);
 ```
+
+With the provisional logger adapter, call `mon_logger_open_for_run` before BPF attachment with the same run ID passed to the alert manager. Append each accepted snapshot through `mon_logger_log_event` before dispatching any finding that cites it. Map the finding, submit it to the manager, and pass only `MON_ALERT_EMITTED` results to `mon_alert_print` and `mon_logger_log_dispatched_alert`. Keep the logger open through the collector drain, then close it with `mon_logger_close` and report flush or close failures.
+
+### Decisions for Japtej and Arihant
+
+Rename the detector result in `monitor/detector.h` to `mon_detection_finding` and assign detector-specific names to its limits. Use one public `mon_alert` type for the dispatched object. In this review the public declarations retain their original names, and our delivery type is temporarily named `mon_dispatched_alert` so both headers compile together.
+
+Agree on carrying immutable per-evidence observation metadata keyed by original processor event ID so the adapter can preserve it after history expiry. Confirm the trigger is included in the detector's bounded evidence list and that the rule IDs and explanation remain available even when score factors are capped. The proposed owner of user-facing alert cooldown and deduplication is the existing alert manager. Arihant's detector retains correlation and score-factor deduplication.
+
+Agree on the run ID input for public logger open and standalone event formatting. Finalize which dispatched type the public logger and terminal entry points accept and the Version 1 file-cap and rotation policy. The public `mon_logger_open`, `mon_logger_log_alert`, `mon_format_event_json`, `mon_format_alert_json`, and `mon_print_alert` declarations await those decisions. The staged relocation leaves all of Japtej's public declarations intact.
 
 ## Verification and outstanding dependencies
 
@@ -92,7 +76,7 @@ Reproduce the standalone event test from the repository root.
 
 ```bash
 mkdir -p build/event-json-review
-cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -Iinclude -Isrc -Isrc/alerts -Isrc/logging \
+cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -Iinclude -Isrc/alerts -Isrc/logging \
   $(pkg-config --cflags json-c) src/event_decoder.c src/event_processor.c src/process_tracker.c \
   src/alerts/alert_types.c src/alerts/alert_manager.c src/logging/json_writer.c \
   src/logging/jsonl_writer.c src/logging/alert_logger.c src/logging/event_logger.c \
@@ -105,9 +89,14 @@ python3 tests/unit_tests/test_event_logging.py valgrind --vgdb=no --leak-check=f
 
 The fixture uses two separate processors with reused event IDs and different run IDs. The reader parses 18 events and two alerts, resolves all ten evidence references, and checks event types, payloads, context, validity and semantics. It also verifies that references survive in-memory history expiry and that duplicate submissions add no JSONL lines.
 
-The documented CMake additions were applied to an isolated copy of the build configuration. GCC 15.2 Debug and Clang 21.1 Release each passed 15 of 15 offline CTests on Linux `7.0.0-44-generic`, with json-c 0.18 and Python 3.14.4. Valgrind 3.26 Memcheck passed the four alert and logging executables in both builds with zero errors, no outstanding heap bytes, and only inherited file descriptors at exit. Tracked and untracked delivery files passed Git whitespace checks. Daemon lifecycle wiring and live acceptance remain pending.
+Use the registered suites for the integrated offline build.
 
-- **Japtej** owns daemon configuration, collection dispatch and lifecycle, the run ID source, CMake registration, normalized event and alert adapter agreement, and the integrated acceptance run with positive and benign controls. The event logger can already consume the current validated processor snapshot.
-- **Arihant** owns YAML rule loading and evaluation, correlation, and scoring. The detection result must expose rule identifiers, severity, score, explanation, optional context and the original processor evidence IDs with observed semantics for Japtej’s alert adapter.
+```bash
+make test BUILD_DIR=build/interface-integration-default
+make test BUILD_DIR=build/interface-integration-release CMAKE_ARGS=-DCMAKE_BUILD_TYPE=Release
+```
 
-Both remote branch heads matched the locally inspectable commit `1702364`, containing only `main/.gitkeep` when checked. The agreed interfaces and detection implementation were unavailable through those branches.
+Both builds passed 17 of 17 offline CTests on x86-64 Ubuntu, kernel `7.0.0-44-generic`, with GCC 15.2, libbpf 1.6.3, and json-c 0.18. The standalone loader test also passed in both builds with injected libbpf failures. Valgrind 3.26 reported zero errors, zero outstanding heap bytes, and only inherited descriptors across nine offline executables per build. The adapter test includes the public umbrella and implementation headers in one translation unit and checks terminal output, matching run and evidence IDs, expired evidence semantics, file permissions, and write counts. Native live acceptance remains pending.
+
+- **Japtej** owns the run ID source, configuration validation, collection dispatch and lifecycle, and native Ubuntu acceptance with a positive fixture and a benign control.
+- **Arihant** owns YAML rule loading and evaluation, correlation, and scoring. The detector needs to supply findings containing the original processor evidence IDs and the metadata described above.

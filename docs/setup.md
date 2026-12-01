@@ -6,13 +6,13 @@ Use native Linux with readable kernel BTF. The proposal targets Linux 5.15 or ne
 
 | Use | Required tools |
 | --- | --- |
-| Configure and build | CMake 3.20 or newer, Make for the wrappers, a strict C11 compiler such as GCC or Clang, pkg-config, libbpf 0.8 or newer, and uthash |
+| Configure and build | CMake 3.20 or newer, Make for the wrappers, a strict C11 compiler such as GCC or Clang, pkg-config, libbpf 0.8 or newer, uthash, and json-c 0.15 or newer |
 | Compile kernel objects | Clang with the BPF backend, bpftool with BTF dump and static linking support, readable `/sys/kernel/btf/vmlinux` |
-| Run offline tests | Bash, awk, LLVM's `llvm-readelf` |
+| Run offline tests | Bash, awk, Python 3, LLVM's `llvm-readelf` |
 | Run approved live checks | Native Linux with permission to load and attach BPF, Bash, Python 3, GNU `timeout`, and authenticated `sudo` in the invoking terminal |
 | Later milestones | libyaml and tooling for reproducible performance measurements |
 
-Package names on Ubuntu include `build-essential`, `cmake`, `pkg-config`, `libbpf-dev`, `uthash-dev`, `clang`, `llvm` and `bpftool`. Some distributions supply bpftool through their kernel-tools packages. The milestone used GCC 15.2.0, Clang/LLVM 21.1.8, bpftool 7.7.0, CMake 4.2.3 and libbpf 1.6.3.
+Package names on Ubuntu include `build-essential`, `cmake`, `pkg-config`, `libbpf-dev`, `uthash-dev`, `libjson-c-dev`, `python3`, `clang`, `llvm` and `bpftool`. Some distributions supply bpftool through their kernel-tools packages. The milestone used GCC 15.2.0, Clang/LLVM 21.1.8, bpftool 7.7.0, CMake 4.2.3 and libbpf 1.6.3.
 
 ## Build commands
 

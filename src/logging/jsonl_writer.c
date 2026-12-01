@@ -101,7 +101,8 @@ int mon_jsonl_open(struct mon_jsonl **out, const char *path, uint64_t max_file_b
     return open_at(out, AT_FDCWD, path, max_file_bytes);
 }
 
-int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *record)
+int mon_jsonl_append_counted(struct mon_jsonl *file, const struct mon_json_record *record,
+                             size_t *bytes_written)
 {
     if (!file)
         return -EINVAL;
@@ -138,6 +139,8 @@ int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *recor
     free(line);
     if (!result) {
         file->size += line_size;
+        if (bytes_written)
+            *bytes_written = line_size;
     } else if (written) {
         int status;
         do {
@@ -149,6 +152,11 @@ int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *recor
         }
     }
     return result;
+}
+
+int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *record)
+{
+    return mon_jsonl_append_counted(file, record, NULL);
 }
 
 static int sync_fd(int fd)
@@ -179,14 +187,53 @@ int mon_jsonl_close(struct mon_jsonl **file)
     return result;
 }
 
+static int open_private_directory(const char *directory)
+{
+    int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    struct stat info;
+    int result = 0;
+    if (fstat(fd, &info) < 0)
+        result = -errno;
+    else if (info.st_uid != geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)))
+        result = -EPERM;
+    if (result) {
+        close(fd);
+        return result;
+    }
+    return fd;
+}
+
+int mon_jsonl_open_private(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes)
+{
+    if (!out || *out || !path || !path[0] || !valid_limit(max_file_bytes))
+        return -EINVAL;
+    char *copy = strdup(path);
+    if (!copy)
+        return -ENOMEM;
+    char *slash = strrchr(copy, '/');
+    const char *directory = ".";
+    const char *name = copy;
+    if (slash) {
+        *slash = '\0';
+        directory = slash == copy ? "/" : copy;
+        name = slash + 1;
+    }
+    int fd = *name ? open_private_directory(directory) : -EINVAL;
+    int result = fd < 0 ? fd : open_at(out, fd, name, max_file_bytes);
+    if (!result)
+        result = sync_fd(fd);
+    if (fd >= 0 && close(fd) < 0 && !result)
+        result = -errno;
+    if (result)
+        mon_jsonl_close(out);
+    free(copy);
+    return result;
+}
+
 static int open_outputs(struct mon_log_outputs *outputs, int directory_fd, uint64_t max_file_bytes)
 {
-    struct stat info;
-    if (fstat(directory_fd, &info) < 0)
-        return -errno;
-    if (info.st_uid != geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)))
-        return -EPERM;
-
     int result = open_at(&outputs->events, directory_fd, "events.jsonl", max_file_bytes);
     if (!result)
         result = open_at(&outputs->alerts, directory_fd, "alerts.jsonl", max_file_bytes);
@@ -202,8 +249,8 @@ int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory,
     struct mon_log_outputs *outputs = calloc(1, sizeof(*outputs));
     if (!outputs)
         return -ENOMEM;
-    int directory_fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int result = directory_fd < 0 ? -errno : open_outputs(outputs, directory_fd, max_file_bytes);
+    int directory_fd = open_private_directory(directory);
+    int result = directory_fd < 0 ? directory_fd : open_outputs(outputs, directory_fd, max_file_bytes);
     if (directory_fd >= 0 && close(directory_fd) < 0 && !result)
         result = -errno;
     if (result) {

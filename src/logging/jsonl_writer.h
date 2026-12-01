@@ -15,7 +15,12 @@ int mon_log_add_run_id(struct mon_json_record *record, uint64_t run_id);
 /* Use a trusted directory and one handle per file. Initialize *out to NULL.
  * Calls return zero or a negative errno. The file limit includes newlines. */
 int mon_jsonl_open(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);
+/* Checks that the containing directory is owner-only and syncs its entries. */
+int mon_jsonl_open_private(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);
 int mon_jsonl_append(struct mon_jsonl *file, const struct mon_json_record *record);
+/* On success, *bytes_written includes the trailing newline. */
+int mon_jsonl_append_counted(struct mon_jsonl *file, const struct mon_json_record *record,
+                             size_t *bytes_written);
 int mon_jsonl_flush(struct mon_jsonl *file);
 /* Flushes, closes, and clears *file even on error. NULL handles are harmless. */
 int mon_jsonl_close(struct mon_jsonl **file);

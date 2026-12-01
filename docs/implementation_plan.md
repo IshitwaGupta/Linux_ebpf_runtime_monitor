@@ -120,7 +120,7 @@ Validated events flow through the processor before the terminal TGID filter. The
 
 Defaults are 4,096 PID entries, 4,096 enriched history records, five minutes of idle retention and a five-second reordering window. The tracker evicts the least recently observed state at capacity. Records beyond the reordering window or older than a known PID generation keep their wire data in history with stale context. Eviction also sets a conservative admission floor for absent TGIDs so that sufficiently old events cannot recreate removed state. Delayed snapshots suppress newer metadata. Historical metadata that has already been replaced can therefore be unavailable.
 
-The [processor interface](../src/event_processor.h) exposes stable arrival-order IDs, copy-out history and generation-based process and child lookups for correlation and detection. IDs are scoped to one daemon lifetime. The ring overwrites its oldest events and history ends with the process. Enrichment is observational and uses captured data. Processes first seen after startup are seeded by a valid event.
+The [processor interface](../include/monitor/event_processor.h) exposes stable arrival-order IDs, copy-out history and generation-based process and child lookups for correlation and detection. IDs are scoped to one daemon lifetime. The ring overwrites its oldest events and history ends with the process. Enrichment is observational and uses captured data. Processes first seen after startup are seeded by a valid event.
 
 Default and Release builds each passed 11 offline tests. Valgrind Memcheck covered the ABI, decoder, tracker, processor, linked-object check and daemon ELF preflight with zero reported errors and no leaks.
 

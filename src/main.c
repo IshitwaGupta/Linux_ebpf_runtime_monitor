@@ -13,9 +13,9 @@
 
 #include <bpf/libbpf.h>
 
-#include "collector.h"
-#include "event_processor.h"
-#include "loader.h"
+#include "monitor/collector.h"
+#include "monitor/event_processor.h"
+#include "monitor/loader.h"
 
 #ifndef MON_DEFAULT_BPF_OBJECT
 #define MON_DEFAULT_BPF_OBJECT "build/bpf/monitor.bpf.o"

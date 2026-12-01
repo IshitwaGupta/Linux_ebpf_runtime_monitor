@@ -1,7 +1,10 @@
 #ifndef MON_EVENT_PROCESSOR_H
 #define MON_EVENT_PROCESSOR_H
 
-#include "process_tracker.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "monitor/process_tracker.h"
 
 struct mon_event_processor;
 
@@ -36,4 +39,4 @@ bool mon_event_processor_process_lookup(struct mon_event_processor *processor, s
 size_t mon_event_processor_children(struct mon_event_processor *processor, struct mon_process_id parent,
                                     struct mon_process_id *children, size_t capacity);
 
-#endif
+#endif /* MON_EVENT_PROCESSOR_H */

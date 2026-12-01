@@ -14,7 +14,7 @@ struct alert_key {
     char rule_ids[MON_ALERT_MAX_RULES][MON_ALERT_RULE_ID_BYTES];
     char finding[MON_ALERT_FINDING_KEY_BYTES];
     size_t evidence_count;
-    struct mon_alert_evidence evidence[MON_ALERT_MAX_EVIDENCE];
+    struct mon_alert_evidence evidence[MON_DISPATCH_MAX_EVIDENCE];
 };
 
 struct alert_cache_entry {
@@ -101,7 +101,7 @@ void mon_alert_manager_destroy(struct mon_alert_manager **manager)
 
 int mon_alert_manager_submit(struct mon_alert_manager *manager,
                              const struct mon_alert_details *details,
-                             uint64_t now_monotonic_ns, struct mon_alert *out)
+                             uint64_t now_monotonic_ns, struct mon_dispatched_alert *out)
 {
     if (!manager || !out || now_monotonic_ns < manager->last_submission_ns ||
         !mon_alert_details_valid(details))
@@ -125,7 +125,7 @@ int mon_alert_manager_submit(struct mon_alert_manager *manager,
     if (manager->sequence == UINT64_MAX)
         return -EOVERFLOW;
 
-    *out = (struct mon_alert){
+    *out = (struct mon_dispatched_alert){
         .id = { .run_id = manager->config.run_id, .sequence = ++manager->sequence },
         .emitted_monotonic_ns = now_monotonic_ns,
         .details = *details,

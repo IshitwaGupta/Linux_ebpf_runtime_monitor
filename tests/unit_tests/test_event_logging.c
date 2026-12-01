@@ -1,7 +1,7 @@
 #include "alert_logger.h"
 #include "alert_manager.h"
 #include "event_logger.h"
-#include "event_processor.h"
+#include "monitor/event_processor.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -133,7 +133,7 @@ static int generate_run(struct mon_log_outputs *outputs, uint64_t run_id)
         },
         .explanation = "Synthetic evidence references",
     };
-    struct mon_alert alert;
+    struct mon_dispatched_alert alert;
     CHECK(mon_alert_manager_submit(manager, &details, 30, &alert) == MON_ALERT_EMITTED);
     CHECK(mon_log_structured_alert(outputs, &alert) == 0);
     CHECK(mon_alert_manager_submit(manager, &details, 31, &alert) == MON_ALERT_SUPPRESSED_DUPLICATE);

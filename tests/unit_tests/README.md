@@ -17,7 +17,7 @@ build_dir=build/telemetry-review
 cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=
 cmake --build "$build_dir" --parallel 4
 ctest --test-dir "$build_dir" --output-on-failure
-cc -std=c11 -O0 -Wall -Wextra -Werror -pedantic-errors -Iinclude -Isrc \
+cc -std=c11 -O0 -Wall -Wextra -Werror -pedantic-errors -Iinclude \
   $(pkg-config --cflags libbpf) tests/unit_tests/test_loader_failures.c \
   "$build_dir/libmonitor_userspace.a" \
   -Wl,--wrap=bpf_object__load,--wrap=bpf_map__update_elem,--wrap=bpf_program__attach,--wrap=bpf_link__destroy \

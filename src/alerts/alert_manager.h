@@ -30,6 +30,6 @@ void mon_alert_manager_destroy(struct mon_alert_manager **manager);
  * The output is caller-owned and contains no pointers into the input or manager. */
 int mon_alert_manager_submit(struct mon_alert_manager *manager,
                              const struct mon_alert_details *details,
-                             uint64_t now_monotonic_ns, struct mon_alert *out);
+                             uint64_t now_monotonic_ns, struct mon_dispatched_alert *out);
 
 #endif

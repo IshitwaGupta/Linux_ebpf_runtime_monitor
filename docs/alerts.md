@@ -6,7 +6,7 @@ The alert module accepts findings with a severity and score supplied by the dete
 
 - `src/alerts/alert_types.h` defines `mon_alert_details`, `mon_alert`, the four severity levels, and the observation status for each evidence event. An alert requires unique rule IDs, unique nonzero evidence event IDs, and an explanation. Rule names and descriptions, wall time, and process and parent context are optional. A process generation pairs host TGID with the group-leader start time.
 - `src/alerts/alert_manager.h` exposes `mon_alert_manager_create`, `mon_alert_manager_submit`, and `mon_alert_manager_destroy`. Initialize the manager pointer to `NULL`. The caller owns the output alert, which can outlive the manager and the input. Calls on a manager are serialized.
-- `src/alerts/alert_formatter.h` exposes `mon_alert_print(FILE *, const struct mon_alert *)`. It writes one line with severity, score, rule metadata, evidence, process context, and an explanation. It escapes backslashes, quotes, control bytes and non-ASCII bytes. Attempts display `attempt/outcome=unknown`. Confirmed outcomes display `outcome=success` or `outcome=failure`. The caller handles stream buffering and flush errors.
+- `src/alerts/alert_formatter.h` exposes `mon_alert_print(FILE *, const struct mon_dispatched_alert *)`. It writes one line with severity, score, rule metadata, evidence, process context, and an explanation. It escapes backslashes, quotes, control bytes and non-ASCII bytes. Attempts display `attempt/outcome=unknown`. Confirmed outcomes display `outcome=success` or `outcome=failure`. The caller handles stream buffering and flush errors.
 
 ## Identifiers and throttling
 
@@ -22,25 +22,7 @@ Duplicates match on severity, the set of rule IDs, and the process identity avai
 2. Create one manager per daemon run, supply a nonzero run ID unique to that run, and use nondecreasing daemon receipt times when submitting. Dispatch `MON_ALERT_EMITTED` to `mon_alert_print` and `mon_log_structured_alert`. Count duplicate and capacity results separately, and surface negative errno returns. Only the emitted result writes the caller's alert buffer.
 3. Persist the same run ID alongside the processor event history IDs in the event stream so evidence references resolve. On shutdown, finish dispatching after the collector drain, close the logging outputs, and destroy the manager. The [logging handoff](logging.md#structured-alert-records) documents the alert schema and combined offline test. Daemon verification needs the agreed detection adapter and a benign control.
 
-The module uses strict C11 and POSIX `gmtime_r` on Linux. It has no extra link dependencies. Add the following to the integration build, which already sets strict C11 globally.
-
-```cmake
-add_library(monitor_alerts STATIC
-    src/alerts/alert_types.c
-    src/alerts/alert_manager.c
-    src/alerts/alert_formatter.c
-)
-target_include_directories(monitor_alerts PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/alerts")
-target_compile_options(monitor_alerts PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-target_link_libraries(runtime-monitor PRIVATE monitor_alerts)
-
-if(BUILD_TESTING)
-    add_executable(test_alerts tests/unit_tests/test_alerts.c)
-    target_link_libraries(test_alerts PRIVATE monitor_alerts)
-    target_compile_options(test_alerts PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-    add_test(NAME alerts COMMAND test_alerts)
-endif()
-```
+CMake builds the strict C11 `monitor_alerts` library and registers its tests. The [interface review](ISHITWA_INTEGRATION_HANDOFF.md#public-header-compatibility-review) documents the provisional detector finding adapter and public type decisions.
 
 ## Standalone verification
 

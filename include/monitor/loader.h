@@ -26,4 +26,4 @@ int mon_loader_detach(struct mon_loader *loader);
 void mon_loader_report_stats(const struct mon_loader *loader);
 void mon_loader_close(struct mon_loader *loader);
 
-#endif
+#endif /* MON_LOADER_H */

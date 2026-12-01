@@ -38,7 +38,7 @@ static const struct mon_alert_details fixture = {
 static int creation(void)
 {
     struct mon_alert_manager *manager = NULL;
-    struct mon_alert alert;
+    struct mon_dispatched_alert alert;
     struct mon_alert_details details = fixture;
     static const char *const names[] = {"LOW", "MEDIUM", "HIGH", "CRITICAL"};
     CHECK(mon_alert_manager_create(&manager, config) == 0);
@@ -71,7 +71,7 @@ static int creation(void)
 static int duplicate_expiry(void)
 {
     struct mon_alert_manager *manager = NULL;
-    struct mon_alert alert = {0};
+    struct mon_dispatched_alert alert = {0};
     struct mon_alert_details reordered = fixture;
     reordered.rules[0] = fixture.rules[1];
     reordered.rules[1] = fixture.rules[0];
@@ -96,7 +96,7 @@ static int duplicate_expiry(void)
 static int distinct_findings(void)
 {
     struct mon_alert_manager *manager = NULL;
-    struct mon_alert alert;
+    struct mon_dispatched_alert alert;
     struct mon_alert_details details = fixture;
     strcpy(details.finding_key, "test-subject-A");
     CHECK(mon_alert_manager_create(&manager, config) == 0);
@@ -130,7 +130,7 @@ static int distinct_findings(void)
 static int bounded_capacity(void)
 {
     struct mon_alert_manager *manager = NULL;
-    struct mon_alert alert;
+    struct mon_dispatched_alert alert;
     struct mon_alert_manager_config small = config;
     small.capacity = 2;
     CHECK(mon_alert_manager_create(&manager, small) == 0);
@@ -155,7 +155,7 @@ static int bounded_capacity(void)
 static int invalid_inputs(void)
 {
     struct mon_alert_manager *manager = NULL;
-    struct mon_alert alert = {0};
+    struct mon_dispatched_alert alert = {0};
     CHECK(mon_alert_manager_create(NULL, config) == -EINVAL);
     CHECK(mon_alert_manager_create(&manager, (struct mon_alert_manager_config){0, 1, 1}) == -EINVAL);
     CHECK(mon_alert_manager_create(&manager, (struct mon_alert_manager_config){1, 0, 1}) == -EINVAL);
@@ -180,7 +180,7 @@ static int invalid_inputs(void)
     details = fixture;
     details.evidence_count = 0;
     CHECK(!mon_alert_details_valid(&details));
-    details.evidence_count = MON_ALERT_MAX_EVIDENCE + 1;
+    details.evidence_count = MON_DISPATCH_MAX_EVIDENCE + 1;
     CHECK(!mon_alert_details_valid(&details));
     details = fixture;
     details.evidence[0].event_id = 0;
@@ -217,7 +217,7 @@ static int invalid_inputs(void)
 
 static int formatting(void)
 {
-    struct mon_alert alert = { .id = { 0x1234, 7 }, .emitted_monotonic_ns = 40, .details = fixture };
+    struct mon_dispatched_alert alert = { .id = { 0x1234, 7 }, .emitted_monotonic_ns = 40, .details = fixture };
     char line[1024];
     FILE *stream = tmpfile();
     CHECK(stream);

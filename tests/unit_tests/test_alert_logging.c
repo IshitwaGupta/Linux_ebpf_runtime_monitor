@@ -39,7 +39,7 @@ static const struct mon_alert_details fixture = {
 static int submit(struct mon_alert_manager *manager, struct mon_log_outputs *outputs, FILE *terminal,
                   const struct mon_alert_details *details, uint64_t now)
 {
-    struct mon_alert alert;
+    struct mon_dispatched_alert alert;
     int result = mon_alert_manager_submit(manager, details, now, &alert);
     if (result == MON_ALERT_EMITTED) {
         result = mon_alert_print(terminal, &alert);
@@ -117,7 +117,7 @@ static int pipeline(const char *directory, const char *events, const char *alert
 static int serialization_errors(const char *directory)
 {
     struct mon_json_record *record = NULL;
-    struct mon_alert alert = {.details = fixture};
+    struct mon_dispatched_alert alert = {.details = fixture};
     CHECK(mon_alert_to_json(&record, &alert) == -EINVAL && !record);
     CHECK(mon_alert_to_json(&record, NULL) == -EINVAL && !record);
     alert.id = (struct mon_alert_id){UINT64_MAX, UINT64_MAX};

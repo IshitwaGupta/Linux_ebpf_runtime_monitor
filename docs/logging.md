@@ -66,43 +66,6 @@ valgrind --vgdb=no --leak-check=full --show-leak-kinds=all \
 
 The test uses synthetic findings and checks the full JSONL records and matching terminal IDs. Nine duplicate submissions and one capacity-throttled submission produce zero additional terminal or JSONL lines. It also checks invalid alert IDs and append errors.
 
-## CMake handoff for Japtej
+## Public logger adapter
 
-Add the dependency and library after `find_package(PkgConfig REQUIRED)`. Use json-c 0.15 or newer with the required 64-bit integer and length-aware serialization APIs.
-
-```cmake
-pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c>=0.15)
-add_library(monitor_logging STATIC
-    src/logging/json_writer.c
-    src/logging/jsonl_writer.c
-)
-target_include_directories(monitor_logging PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/logging")
-target_link_libraries(monitor_logging PRIVATE PkgConfig::JSONC)
-target_compile_options(monitor_logging PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-```
-
-Add the following inside `if(BUILD_TESTING)`.
-
-```cmake
-add_executable(test_logging tests/unit_tests/test_logging.c)
-target_link_libraries(test_logging PRIVATE monitor_logging)
-target_compile_options(test_logging PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-target_link_options(test_logging PRIVATE
-    "LINKER:--wrap=write" "LINKER:--wrap=fsync" "LINKER:--wrap=close")
-add_test(NAME logging COMMAND test_logging)
-```
-
-After defining both `monitor_logging` and `monitor_alerts`, wire the adapter and its test.
-
-```cmake
-target_sources(monitor_logging PRIVATE src/logging/alert_logger.c)
-target_link_libraries(monitor_logging PUBLIC monitor_alerts)
-if(BUILD_TESTING)
-    add_executable(test_alert_logging tests/unit_tests/test_alert_logging.c)
-    target_link_libraries(test_alert_logging PRIVATE monitor_logging)
-    target_compile_options(test_alert_logging PRIVATE -Wall -Wextra -Werror -pedantic-errors)
-    add_test(NAME alert_logging COMMAND test_alert_logging)
-endif()
-```
-
-The [integration handoff](ISHITWA_INTEGRATION_HANDOFF.md) provides the complete CMake additions including the event adapter, the lifecycle wiring, and the outstanding detection dependencies.
+CMake builds `monitor_logging` and registers the logging tests. The [integration handoff](ISHITWA_INTEGRATION_HANDOFF.md#public-header-compatibility-review) documents the compatible public entry points, the provisional run-aware and dispatched-alert entry points, and the pending configuration decisions.

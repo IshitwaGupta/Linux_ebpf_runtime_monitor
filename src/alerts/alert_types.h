@@ -5,8 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MON_ALERT_MAX_RULES 8u
-#define MON_ALERT_MAX_EVIDENCE 16u
+#define MON_ALERT_MAX_RULES 16u
+#define MON_DISPATCH_MAX_EVIDENCE 16u
 #define MON_ALERT_RULE_ID_BYTES 64u
 #define MON_ALERT_FINDING_KEY_BYTES 128u
 #define MON_ALERT_ID_BYTES 38u /* 16 hex digits, colon, up to 20 decimal digits, NUL. */
@@ -32,7 +32,7 @@ struct mon_alert_id {
 
 struct mon_alert_rule {
     char id[MON_ALERT_RULE_ID_BYTES];
-    char name[96];
+    char name[128];
     char description[256];
 };
 
@@ -64,13 +64,13 @@ struct mon_alert_details {
     size_t rule_count;
     struct mon_alert_rule rules[MON_ALERT_MAX_RULES];
     size_t evidence_count;
-    struct mon_alert_evidence evidence[MON_ALERT_MAX_EVIDENCE];
+    struct mon_alert_evidence evidence[MON_DISPATCH_MAX_EVIDENCE];
     char explanation[512];
     /* Optional, canonical subject of the finding within the rules and process. */
     char finding_key[MON_ALERT_FINDING_KEY_BYTES];
 };
 
-struct mon_alert {
+struct mon_dispatched_alert {
     struct mon_alert_id id;
     uint64_t emitted_monotonic_ns;
     struct mon_alert_details details;
