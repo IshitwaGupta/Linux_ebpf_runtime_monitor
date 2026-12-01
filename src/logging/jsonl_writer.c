@@ -5,6 +5,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -22,6 +24,16 @@ struct mon_log_outputs {
     struct mon_jsonl *events;
     struct mon_jsonl *alerts;
 };
+
+int mon_log_add_run_id(struct mon_json_record *record, uint64_t run_id)
+{
+    if (!run_id)
+        return -EINVAL;
+    char text[17];
+    if (snprintf(text, sizeof(text), "%016" PRIx64, run_id) != 16)
+        return -EIO;
+    return mon_json_add_text(record, "run_id", text, sizeof(text) - 1);
+}
 
 static int inspect_file(int fd, uint64_t limit, uint64_t *size)
 {

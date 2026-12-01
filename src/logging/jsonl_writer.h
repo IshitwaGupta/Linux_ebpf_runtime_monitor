@@ -9,6 +9,9 @@ struct mon_log_outputs;
 #define MON_JSONL_MAX_LINE_BYTES (64u * 1024u)
 #define MON_LOG_DIRECTORY "logs"
 
+/* Adds the shared event and alert run identifier as 16 lowercase hex digits. */
+int mon_log_add_run_id(struct mon_json_record *record, uint64_t run_id);
+
 /* Use a trusted directory and one handle per file. Initialize *out to NULL.
  * Calls return zero or a negative errno. The file limit includes newlines. */
 int mon_jsonl_open(struct mon_jsonl **out, const char *path, uint64_t max_file_bytes);

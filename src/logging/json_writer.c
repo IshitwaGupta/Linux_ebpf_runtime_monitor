@@ -119,6 +119,15 @@ int mon_json_add_bytes(struct mon_json_record *record, const char *key, const vo
     return result;
 }
 
+int mon_json_add_text_or_hex(struct mon_json_record *record, const char *key, const char *hex_key,
+                             const char *text, size_t size)
+{
+    if (!key || !hex_key || !valid_utf8(key, strlen(key)))
+        return -EINVAL;
+    int result = mon_json_add_text(record, key, text, size);
+    return result == -EILSEQ ? mon_json_add_bytes(record, hex_key, text, size) : result;
+}
+
 int mon_json_add_int(struct mon_json_record *record, const char *key, int64_t number)
 {
     struct json_object *value = json_object_new_int64(number);

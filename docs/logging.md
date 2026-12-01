@@ -31,6 +31,10 @@ Use a deployment-defined cap for each active file, for example 16 MiB. When an a
 
 For non-UTF-8 text, the corresponding `<field>_hex` key carries the original bytes in lowercase hex. Use a lossless integer reader for timestamps and event IDs.
 
+## Structured event records
+
+`src/logging/event_logger.h` exposes `mon_event_to_json` and `mon_log_structured_event`. Both take the processor's `mon_enriched_event` snapshot and the daemon's nonzero run ID. Use the same run ID for the alert manager. The snapshot already contains the original processor-issued event ID, validated record, and process context. The [integration handoff](ISHITWA_INTEGRATION_HANDOFF.md) documents event schema version 1 and the evidence join.
+
 ## Standalone tests
 
 ```bash
@@ -101,4 +105,4 @@ if(BUILD_TESTING)
 endif()
 ```
 
-Link `runtime-monitor` against `monitor_logging`. Open the sinks at startup before BPF attachment and close them after the final collector drain. Preserve field validity and attempt/outcome semantics. Surface append, flush, and close errors. The remaining dependencies are the agreed normalized event and detection-result headers, their adapters to the event schema and `mon_alert_details`, and daemon dispatch and lifecycle wiring.
+The [integration handoff](ISHITWA_INTEGRATION_HANDOFF.md) provides the complete CMake additions including the event adapter, the lifecycle wiring, and the outstanding detection dependencies.

@@ -13,9 +13,7 @@ static int add_optional_text(struct mon_json_record *record, const char *key,
 {
     if (!text[0])
         return 0;
-    size_t length = strlen(text);
-    int result = mon_json_add_text(record, key, text, length);
-    return result == -EILSEQ ? mon_json_add_bytes(record, hex_key, text, length) : result;
+    return mon_json_add_text_or_hex(record, key, hex_key, text, strlen(text));
 }
 
 static int add_rule(struct mon_json_record *record, size_t index, const void *context)
@@ -100,7 +98,7 @@ int mon_alert_to_json(struct mon_json_record **out, const struct mon_alert *aler
     if (!result)
         result = add_text(record, "alert_id", id);
     if (!result)
-        result = mon_json_add_text(record, "run_id", id, strcspn(id, ":"));
+        result = mon_log_add_run_id(record, alert->id.run_id);
     if (!result)
         result = mon_json_add_uint(record, "emitted_monotonic_ns", alert->emitted_monotonic_ns);
     if (!result)
