@@ -21,6 +21,8 @@ For a daemon built outside `build/`, pass its path with `sudo env MONITOR_DAEMON
 
 The web server runs as the ordinary operator. The authenticated loopback review endpoint requires a confirmed same-origin POST. Its inherited Unix socket accepts three decisions for currently held demo alert IDs. General-purpose command execution, manual quarantine and PID selection remain CLI-only. **Keep Quarantined** records a verified stop without sending another signal. **Release** checks that the original leader has left its job-control stop. **Terminate** checks for process exit on the pinned pidfd. The journal records a distinct `unconfirmed` outcome if a requested transition cannot be observed. The supervisor attempts to release outstanding demo holds at the review deadline or orderly session shutdown. The terminal watchdog bounds the same disposable workload if the service stops unexpectedly.
 
+The watchdog checks its launch cgroup before executing the combined workload. A terminal inside `system.slice` or `init.scope` would pass its cgroup membership to the child even if the child creates a new POSIX session. In that context the launcher asks the ordinary user's systemd manager to start a user scope and rechecks the cgroup there. If a suitable user scope is unavailable, launch the command from an ordinary login terminal. The root system service stays responsible for monitoring and the broker, and its dashboard remains unprivileged.
+
 The static fixture has no arbitrary executable or file argument. It reads a harmless file installed by the supervisor and connects to a listener it owns on IPv4 loopback. Other processes may appear in the risk ranking. They are ineligible for this automatic action. Process suspension and the sandbox's namespace isolation remain separate workflows. [Professor demonstration](DEMO_GUIDE.md)
 
 ### Identity and eligibility
@@ -50,6 +52,7 @@ Each line is a JSON object. Records are appended under an exclusive lock and syn
 | `observation` | Optional verified academic outcome. Values are `leader_stopped`, `resumed` and `exited`. |
 | `signal` | Integer Linux signal number requested by the action. |
 | `errno` | Integer, zero for intent and signal acceptance, positive for failure or rejection. |
+| `failure_check` | Optional identifier of the failed check, for example `protected_cgroup`, `target_capabilities`, `user_namespace_access` or `pidfd_send_signal`. A failed signal call follows a recorded intent. A rejection happens during preflight. |
 | `prior_custody` | Integer state before the request. Values 0–6 are `unmanaged`, `stop_pending`, `stop_requested`, `release_pending`, `released`, `terminate_pending` and `terminate_requested`. A failed request preserves this state. |
 
 An intent without an outcome indicates uncertainty after an interruption or write failure. An approved release can recover a `stop_pending` hold if that identity is observed in a job-control stop. Pending release and termination require administrator review outside the CLI. Preserve the journal and keep disk space available while any hold or pending request exists.

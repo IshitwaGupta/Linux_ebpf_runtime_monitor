@@ -203,30 +203,35 @@ int mon_process_capture(pid_t pid, uint64_t start_ns, uint64_t event_ns,
     return result;
 }
 
-static int protect_ancestors(pid_t target)
+static int protect_ancestors(pid_t target, const char **check)
 {
     pid_t pid = getpid();
     for (unsigned depth = 0; depth < 256 && pid > 1; ++depth) {
+        *check = "protected_ancestor";
         if (pid == target)
             return -EPERM;
         char path[64];
         snprintf(path, sizeof(path), "/proc/%jd", (intmax_t)pid);
+        *check = "ancestor_proc_open";
         int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0)
             return -errno;
         uint64_t ticks;
         char state;
+        *check = "ancestor_stat";
         int result = read_stat(fd, &ticks, &state, &pid);
         close(fd);
         if (result)
             return result;
     }
+    *check = "ancestor_chain_incomplete";
     return pid == 1 ? 0 : -EPERM;
 }
 
-static int check_credentials(int procfd)
+static int check_credentials(int procfd, const char **check)
 {
     char text[16384];
+    *check = "target_status";
     int result = read_proc(procfd, "status", text, sizeof(text));
     if (result)
         return result;
@@ -237,55 +242,78 @@ static int check_credentials(int procfd)
         char extra;
         uint64_t caps;
         if (!strncmp(line, "Uid:", 4)) {
+            *check = "target_uids";
             if (sscanf(line + 4, "%u %u %u %u %c", &real, &effective, &saved, &fs, &extra) != 4 ||
                 real < 1000 || real == 65534 || real != effective || real != saved || real != fs)
                 return -EPERM;
             fields |= 1u;
         } else if (!strncmp(line, "NSpid:", 6)) {
+            *check = "target_pid_namespace";
             if (sscanf(line + 6, "%u %c", &pid, &extra) != 1)
                 return -EPERM;
             fields |= 2u;
         } else if (!strncmp(line, "TracerPid:", 10)) {
+            *check = "target_tracer";
             if (sscanf(line + 10, "%u %c", &pid, &extra) != 1 || pid)
                 return -EPERM;
             fields |= 32u;
         } else if (!strncmp(line, "CapInh:", 7) || !strncmp(line, "CapPrm:", 7) ||
                    !strncmp(line, "CapEff:", 7) || !strncmp(line, "CapAmb:", 7)) {
+            *check = "target_capabilities";
             if (sscanf(line + 7, "%" SCNx64 " %c", &caps, &extra) != 1 || caps)
                 return -EPERM;
             fields += 4u;
         }
     }
+    *check = "target_status_incomplete";
     if (fields != 51u)
         return -EPERM;
+    *check = "target_cgroup_read";
     result = read_proc(procfd, "cgroup", text, sizeof(text));
     if (result)
         return result;
+    *check = "protected_cgroup";
     if (strstr(text, "/system.slice") || strstr(text, "/init.scope"))
         return -EPERM;
     struct stat self, target;
+    *check = "user_namespace_access";
     if (stat("/proc/self/ns/user", &self) < 0 || fstatat(procfd, "ns/user", &target, 0) < 0)
         return -errno;
+    *check = "target_user_namespace";
     if (self.st_dev != target.st_dev || self.st_ino != target.st_ino)
         return -EPERM;
+    *check = "target_executable_access";
     if (stat("/proc/self/exe", &self) < 0 || fstatat(procfd, "exe", &target, 0) < 0)
         return -errno;
+    *check = "protected_monitor_executable";
     return self.st_dev == target.st_dev && self.st_ino == target.st_ino ? -EPERM : 0;
 }
 
 int mon_process_verify(const struct mon_process_handle *handle,
-                       uint64_t start_ticks, bool check_policy, char *state)
+                       uint64_t start_ticks, bool check_policy, char *state, const char **check)
 {
+    const char *unused;
+    if (!check)
+        check = &unused;
     uint64_t actual;
     pid_t parent;
+    *check = "target_stat";
     int result = read_stat(handle->procfd, &actual, state, &parent);
-    if (!result && actual != start_ticks)
-        result = -ESTALE;
-    if (!result && (*state == 'Z' || *state == 'X' || *state == 'x'))
-        result = -ESRCH;
-    if (!result && check_policy)
-        result = check_credentials(handle->procfd);
-    return result ? result : live(handle);
+    if (result)
+        return result;
+    *check = "target_start_ticks";
+    if (actual != start_ticks)
+        return -ESTALE;
+    *check = "target_liveness";
+    if (*state == 'Z' || *state == 'X' || *state == 'x')
+        return -ESRCH;
+    if (check_policy) {
+        result = check_credentials(handle->procfd, check);
+        if (result)
+            return result;
+    }
+    *check = "target_liveness";
+    return live(handle);
 }
 
 int mon_process_signal(const struct mon_process_handle *handle, int signal_number)
@@ -293,7 +321,8 @@ int mon_process_signal(const struct mon_process_handle *handle, int signal_numbe
     return syscall(SYS_pidfd_send_signal, handle->pidfd, signal_number, NULL, 0) < 0 ? -errno : 0;
 }
 
-int mon_process_check_target(pid_t pid)
+int mon_process_check_target(pid_t pid, const char **check)
 {
-    return pid <= 1 ? -EPERM : protect_ancestors(pid);
+    *check = "protected_pid";
+    return pid <= 1 ? -EPERM : protect_ancestors(pid, check);
 }

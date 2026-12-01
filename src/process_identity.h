@@ -32,8 +32,8 @@ int mon_process_capture(pid_t pid, uint64_t start_ns, uint64_t event_ns,
 int mon_process_open(pid_t pid, struct mon_process_handle *handle);
 void mon_process_close(struct mon_process_handle *handle);
 int mon_process_verify(const struct mon_process_handle *handle,
-                       uint64_t start_ticks, bool check_policy, char *state);
-int mon_process_check_target(pid_t pid);
+                       uint64_t start_ticks, bool check_policy, char *state, const char **check);
+int mon_process_check_target(pid_t pid, const char **check);
 int mon_process_signal(const struct mon_process_handle *handle, int signal_number);
 
 #endif

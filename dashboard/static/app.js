@@ -559,7 +559,8 @@ async function containmentDialog(row) {
     ["Boot ID", detail.boot_id], ["Start ticks", detail.start_ticks], ["Identity source", detail.boot_id ? alias : null],
     ["Quarantine time", auditTime(detail.quarantine)], ["Score", detail.score], ["Severity", human(detail.severity)]]);
   const history = list(detail.history).map(entry => `<li>${label(human(entry.action), auditTime(entry))}${outcome(entry)}
-    <p>${esc(human(entry.observation))}</p>
+    ${entry.observation ? `<p>${esc(human(entry.observation))}</p>` : ""}
+    ${entry.failure_check ? `<p>Failed check · ${esc(human(entry.failure_check))}</p>` : ""}
     <p class="muted">Operator UID ${esc(entry.operator_uid ?? "—")} · UID ${esc(entry.actor_uid ?? "—")} · Effective UID ${esc(entry.actor_euid ?? "—")} · Login UID ${esc(entry.actor_login_uid ?? "—")}</p>
     <p class="row-sub mono">Request ${esc(entry.request_id ?? "—")}${entry.signal ? " · Signal " + esc(entry.signal) : ""}</p></li>`).join("");
   present(detail.comm ? detail.comm + " containment case" : "Containment case",

@@ -92,3 +92,11 @@ make -j4 test BUILD_DIR=build/academic-live-release CMAKE_ARGS=-DCMAKE_BUILD_TYP
 ```
 
 The native demonstration was outside these checks. The verification workspace had no running monitor, had a read-only `/run`, and did not expose a native systemd system manager. Start the single academic session on the authorized native host to verify syscall capture through review in the browser. [Professor walkthrough](DEMO_GUIDE.md)
+
+## Automatic-quarantine rejection diagnostics
+
+An old `rejected` record with `errno=1` shows that containment stopped during preflight. Kernel signal denial occurs after the intent record and is recorded as `failed`. The old record did not retain the failing check, and the reported target had already exited.
+
+The `containment_rejection_path` fixture supplies a protected system cgroup to the real eligibility check and verifies `rejected`, `EPERM` and `failure_check=protected_cgroup`. It then injects a signal denial in an eligible context and verifies `intent` followed by `failed` with `failure_check=pidfd_send_signal`. The allowed case sends real SIGSTOP and SIGCONT to its disposable child. The `academic_watchdog` fixture checks launch routing and reaping of a real stopped child after a timeout.
+
+An ordinary-user native probe against the already running monitor launched a fresh combined fixture in `user.slice`. The native monitor journal recorded that PID at MEDIUM 25 and CRITICAL 100. Its original PID transitioned from sleeping to job-control stop, observed through procfs. The probe cleaned up its own child with a pidfd. A separate ordinary-user systemd probe confirmed that the launcher command creates a real `user.slice` scope. These checks did not restart or replace the running monitor. The default and Release suites each cover 36 registered checks. Valgrind reported zero errors and no leaked allocations in the containment preflight fixture. The native intermediate ranking score, authenticated browser dispositions and a complete run of the patched native service remain unverified. [Native walkthrough](DEMO_GUIDE.md#professor-demonstration)

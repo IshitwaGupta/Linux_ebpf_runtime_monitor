@@ -32,6 +32,19 @@ Run the same test command again after releasing or terminating a case to show th
 
 The academic policy adds three rules to a runtime copy of the shipped rules while the mode is enabled. Production starts without `--academic-demo` use their normal policy. A stop suspends the process. The separate sandbox runner provides namespace isolation for its bundled workloads. [Containment safeguards](containment.md#academic-demonstration-mode)
 
+### Check a rejected hold
+
+Run the workload from an ordinary login terminal. To inspect the terminal's launch context, run `cat /proc/$$/cgroup`. If it belongs to a protected system cgroup, the combined launcher attempts to enter an ordinary-user systemd scope before starting the workload.
+
+While the case is pending, use the PID printed in terminal 2 to confirm the leader is stopped. The process state starts with `T` during a job-control stop.
+
+```bash
+read -r -p 'Workload PID: ' PID
+ps -o pid=,stat=,comm= -p "$PID"
+```
+
+For a rejected action, open its **Quarantine** journal entry and read **Failed check**. The new `failure_check` field distinguishes eligibility, procfs access and signal authorization. Older entries containing only `rejected` and `EPERM` establish a preflight failure but cannot identify the exact check.
+
 ### Individual harmless workloads
 
 Run these from terminal 2 using the same session. The individual workloads do not qualify for the academic automatic action. Ordinary production rules can still report routine shell or temporary-file activity.

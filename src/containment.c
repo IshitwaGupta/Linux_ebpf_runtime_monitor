@@ -45,6 +45,7 @@ struct target {
     enum custody custody;
     bool verify;
     bool signal_accepted;
+    const char *check;
     uint32_t operator_uid;
 };
 
@@ -284,6 +285,8 @@ static int audit(struct mon_jsonl *journal, const struct target *target, enum ac
         result = mon_json_add_uint(record, "prior_custody", target->custody);
     if (!result)
         result = mon_json_add_int(record, "errno", -error);
+    if (!result && error && target->check)
+        result = mon_json_add_text(record, "failure_check", target->check, strlen(target->check));
     if (!result && target->identity.pid)
         result = mon_json_add_uint(record, "tgid", (uint64_t)target->identity.pid);
     if (!result && target->identity.pid)
@@ -298,12 +301,13 @@ static int audit(struct mon_jsonl *journal, const struct target *target, enum ac
     return result;
 }
 
-static int eligible(const struct mon_process_handle *handle, const struct target *target, enum action action)
+static int eligible(const struct mon_process_handle *handle, struct target *target, enum action action)
 {
     char state;
-    int result = mon_process_verify(handle, target->identity.start_ticks, true, &state);
+    int result = mon_process_verify(handle, target->identity.start_ticks, true, &state, &target->check);
     if (result)
         return result;
+    target->check = "target_stop_state";
     if (action == QUARANTINE)
         return state == 'T' || state == 't' ? -EBUSY : 0;
     return state == 'T' ? 0 : -EAGAIN;
@@ -319,7 +323,7 @@ static int verify_outcome(const struct mon_process_handle *handle,
     }
     for (int i = 0; i < 50; ++i) {
         char state;
-        int result = mon_process_verify(handle, target->identity.start_ticks, false, &state);
+        int result = mon_process_verify(handle, target->identity.start_ticks, false, &state, NULL);
         if (result)
             return result;
         if (action == RELEASE ? state != 'T' && state != 't' : state == 'T')
@@ -345,17 +349,22 @@ static int send_action(struct mon_jsonl *journal, struct target *target, enum ac
         return logged ? logged : result;
     }
     result = audit(journal, target, action, INTENT, request, 0);
-    if (result)
+    if (result) {
+        target->check = "intent_journal";
         return result;
+    }
     /* Disk sync can block. Recheck the pinned task immediately before signaling. */
-    result = mon_process_check_target(target->identity.pid);
+    result = mon_process_check_target(target->identity.pid, &target->check);
     if (!result)
         result = eligible(handle, target, action);
-    if (!result && action != KEEP)
+    if (!result && action != KEEP) {
+        target->check = "pidfd_send_signal";
         result = mon_process_signal(handle, action_signals[action]);
+    }
     target->signal_accepted = !result && action != KEEP;
     enum audit_stage stage = result ? FAILED : SIGNAL_SENT;
     if (!result && (target->verify || action == KEEP)) {
+        target->check = "observe_signal_outcome";
         result = verify_outcome(handle, target, action);
         stage = result ? UNCONFIRMED : VERIFIED;
     }
@@ -363,6 +372,7 @@ static int send_action(struct mon_jsonl *journal, struct target *target, enum ac
     if (logged) {
         fprintf(stderr, "Containment outcome could not be persisted (signal accepted: %s): %s\n",
                 target->signal_accepted ? "yes" : "no", strerror(-logged));
+        target->check = "outcome_journal";
         return logged;
     }
     if (!result)
@@ -386,10 +396,14 @@ static int run_action(const char *path, struct target *target, enum action actio
         return result;
     }
 
+    target->check = "custody_journal";
     if (action == QUARANTINE) {
+        target->check = "alert_identity";
         result = find_alert(directory, target);
-        if (!result)
+        if (!result) {
+            target->check = "custody_journal";
             result = replay(journal, target, true);
+        }
     } else {
         result = replay(journal, target, false);
         if (!result && !target->identity.pid)
@@ -400,9 +414,12 @@ static int run_action(const char *path, struct target *target, enum action actio
     close(directory);
 
     struct mon_process_handle handle = {.pidfd = -1, .procfd = -1};
-    if (!result && strcmp(target->identity.boot_id, boot_id))
+    if (!result && strcmp(target->identity.boot_id, boot_id)) {
+        target->check = "boot_identity";
         result = -ESTALE;
+    }
     if (!result && action != STATUS) {
+        target->check = "custody_state";
         if (action == QUARANTINE && target->custody != UNMANAGED && target->custody != RELEASED)
             result = -EALREADY;
         if (action == RELEASE && target->custody != STOP_PENDING && target->custody != STOP_REQUESTED)
@@ -410,14 +427,16 @@ static int run_action(const char *path, struct target *target, enum action actio
         if ((action == TERMINATE || action == KEEP) && target->custody != STOP_REQUESTED)
             result = -EPERM;
         if (!result)
-            result = mon_process_check_target(target->identity.pid);
+            result = mon_process_check_target(target->identity.pid, &target->check);
     }
-    if (!result)
+    if (!result) {
+        target->check = "pin_target";
         result = mon_process_open(target->identity.pid, &handle);
+    }
     if (action == STATUS) {
         char state = '?';
         if (!result)
-            result = mon_process_verify(&handle, target->identity.start_ticks, false, &state);
+            result = mon_process_verify(&handle, target->identity.start_ticks, false, &state, &target->check);
         if (target->identity.pid) {
             const char *observation = result == -ESTALE ? "stale" :
                 result == -ESRCH || result == -ENOENT ? "exited" : result ? "unknown" :
@@ -435,6 +454,8 @@ static int run_action(const char *path, struct target *target, enum action actio
 
     mon_process_close(&handle);
     int closed = mon_jsonl_close(&journal);
+    if (!result && closed)
+        target->check = "custody_journal_close";
     return result ? result : closed;
 }
 
@@ -493,7 +514,8 @@ int mon_containment_command(int argc, char **argv)
     uselocale(previous);
     freelocale(numeric);
     if (result)
-        fprintf(stderr, "%s alert %s: %s\n", actions[action], target.alert_id, strerror(-result));
+        fprintf(stderr, "%s alert %s (%s): %s\n", actions[action], target.alert_id,
+                target.check ? target.check : "containment_io", strerror(-result));
     if (result && verify && target.signal_accepted)
         return 3;
     return result ? 1 : 0;

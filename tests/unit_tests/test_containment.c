@@ -6,9 +6,11 @@
 #include "jsonl_writer.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +32,37 @@ int __wrap_mon_containment_admin_context(char boot[MON_BOOT_ID_BYTES])
         return __real_mon_containment_admin_context(boot);
     memcpy(boot, boot_id, sizeof(boot_id));
     return 0;
+}
+
+static const char *fixture_cgroup;
+static bool deny_signal;
+
+int __real_openat(int directory, const char *name, int flags, ...);
+int __real_mon_process_signal(const struct mon_process_handle *handle, int signal_number);
+
+int __wrap_openat(int directory, const char *name, int flags, ...)
+{
+    if (fixture_cgroup && !strcmp(name, "cgroup")) {
+        int pipefd[2];
+        assert(pipe2(pipefd, O_CLOEXEC) == 0);
+        size_t size = strlen(fixture_cgroup);
+        assert(write(pipefd[1], fixture_cgroup, size) == (ssize_t)size);
+        assert(close(pipefd[1]) == 0);
+        return pipefd[0];
+    }
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return __real_openat(directory, name, flags, mode);
+    }
+    return __real_openat(directory, name, flags);
+}
+
+int __wrap_mon_process_signal(const struct mon_process_handle *handle, int signal_number)
+{
+    return deny_signal ? -EPERM : __real_mon_process_signal(handle, signal_number);
 }
 
 static uint64_t now_ns(void)
@@ -133,6 +166,60 @@ static void remove_alerts(char *directory, struct mon_log_outputs **logs)
     assert(unlink(path) == 0);
 }
 
+static int check_rejection_path(void)
+{
+    char directory[] = "/tmp/monitor-rejection.XXXXXX";
+    assert(mkdtemp(directory));
+    allow_fixture = true;
+    struct mon_process_clock_anchor anchor;
+    assert(mon_process_clock_anchor(&anchor) == 0);
+    uint64_t started = now_ns();
+    pid_t child = start_child();
+    const struct timespec delay = {.tv_nsec = 100000000};
+    assert(nanosleep(&delay, NULL) == 0);
+    struct mon_process_identity identity;
+    assert(mon_process_capture(child, started, now_ns(), &anchor, boot_id, &identity) == 0);
+    struct mon_log_outputs *logs = NULL;
+    assert(mon_log_outputs_open(&logs, directory, 1024 * 1024) == 0);
+    add_alert(logs, identity, 1, started, true);
+    assert(mon_log_outputs_flush(logs) == 0);
+
+    fixture_cgroup = "0::/system.slice/terminal.service\n";
+    assert(command("quarantine", directory, 1, true) == 1);
+    int status;
+    assert(waitpid(child, &status, WUNTRACED | WNOHANG) == 0);
+
+    fixture_cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-demo.scope\n";
+    deny_signal = true;
+    assert(command("quarantine", directory, 1, true) == 1);
+    assert(waitpid(child, &status, WUNTRACED | WNOHANG) == 0);
+    deny_signal = false;
+    assert(command("quarantine", directory, 1, true) == 0);
+    observed(child, WUNTRACED, SIGSTOP);
+    assert(command("release", directory, 1, true) == 0);
+    observed(child, WCONTINUED, SIGCONT);
+    assert(kill(child, SIGTERM) == 0);
+    observed(child, 0, SIGTERM);
+    fixture_cgroup = NULL;
+
+    char path[256], line[4096];
+    snprintf(path, sizeof(path), "%s/quarantine.jsonl", directory);
+    FILE *audit = fopen(path, "r");
+    assert(audit && fgets(line, sizeof(line), audit));
+    assert(strstr(line, "\"stage\":\"rejected\"") && strstr(line, "\"errno\":1") &&
+           strstr(line, "\"failure_check\":\"protected_cgroup\""));
+    assert(fgets(line, sizeof(line), audit) && strstr(line, "\"stage\":\"intent\""));
+    assert(fgets(line, sizeof(line), audit) && strstr(line, "\"stage\":\"failed\"") &&
+           strstr(line, "\"errno\":1") && strstr(line, "\"failure_check\":\"pidfd_send_signal\""));
+    assert(fclose(audit) == 0);
+    remove_alerts(directory, &logs);
+    snprintf(path, sizeof(path), "%s/quarantine.jsonl", directory);
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/events.jsonl", directory);
+    assert(unlink(path) == 0 && rmdir(directory) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "containment")) {
@@ -143,11 +230,13 @@ int main(int argc, char **argv)
         sleep(15);
         return 0;
     }
-    bool preflight_only = argc == 2 && !strcmp(argv[1], "--preflight-only");
-    assert(argc == 1 || preflight_only);
     if (geteuid() < 1000 || geteuid() == 65534)
         return 77;
     alarm(15);
+    if (argc == 2 && !strcmp(argv[1], "--rejection-path"))
+        return check_rejection_path();
+    bool preflight_only = argc == 2 && !strcmp(argv[1], "--preflight-only");
+    assert(argc == 1 || preflight_only);
     char directory[] = "/tmp/monitor-containment.XXXXXX";
     assert(mkdtemp(directory));
     assert(command("quarantine", directory, 1, false) == 2);
