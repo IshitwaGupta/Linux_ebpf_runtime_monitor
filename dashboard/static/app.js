@@ -22,9 +22,25 @@ function table(head, rows, onclickAttr) {
 const evRow = (x, i) => { const r = x.r, p = r.process || {};
   return `<tr data-i="${i}"><td>${esc(ts(x) || mono(r))}</td><td>${esc(r.event_id)}</td><td>${esc(r.event_type)}</td><td>${esc(p.comm)}</td><td>${esc(p.tgid)}</td><td>${esc(p.uid)}</td><td class="mono">${esc(detail(r))}</td><td>${esc(r.phase)}/${esc(r.outcome)}</td></tr>`; };
 const EV_HEAD = ["Time", "ID", "Type", "Process", "PID", "UID", "Detail", "Phase/outcome"];
+const NET_HEAD = ["Time", "Process", "PID", "Executable", "Destination IP", "Port", "Family", "Phase/outcome"];
+const netInputs = ["#net-pid", "#net-destination", "#net-port", "#net-family"];
+const netRow = (x, i) => {
+  const r = x.r, p = r.process || {}, n = r.payload || {};
+  return `<tr data-i="${i}"><td>${esc(ts(x) || mono(r))}</td><td>${esc(p.comm)}</td><td>${esc(p.tgid)}</td>
+    <td>${esc(p.executable ?? "Unknown")}</td><td class="mono">${esc(n.destination_address ?? "Unknown")}</td>
+    <td>${esc(n.destination_port ?? "Unknown")}</td><td>${esc(n.address_family ?? n.family)}</td>
+    <td>${esc(n.connection_phase ?? r.phase)}/${esc(n.connection_outcome ?? r.outcome)}</td></tr>`;
+};
 const bars = (pairs, fmt = esc) => { const m = Math.max(1, ...pairs.map(p => p[1])); return pairs.map(([k, v]) => `<div class="bar"><span title="${esc(k)}">${fmt(k)}</span><i style="width:${v / m * 100}%"></i><b>${v}</b></div>`).join("") || `<p class="note">No data yet.</p>`; };
 const qs = o => new URLSearchParams(Object.entries(o).filter(([, v]) => v)).toString();
-const api = async (p, o = {}) => { const r = await fetch(`/api/${p}?${qs(o)}`); if (!r.ok) throw new Error(p + " " + r.status); return r.json(); };
+const api = async (p, o = {}) => {
+  const r = await fetch(`/api/${p}?${qs(o)}`);
+  if (!r.ok) {
+    const detail = await r.json().catch(() => ({}));
+    throw new Error(detail.error || p + " " + r.status);
+  }
+  return r.json();
+};
 
 function chart(sum) {
   const c = $("#tl"); if (!c) return;
@@ -51,8 +67,17 @@ const views = {
   },
   async events() { S.rows = await api("events", {q: $("#q").value, type: $("#type").value, limit: 300});
     $("#view").innerHTML = table(EV_HEAD, S.rows.map(evRow)); },
-  async network() { S.rows = await api("events", {q: $("#q").value, type: "NETWORK_CONNECT", limit: 300});
-    $("#view").innerHTML = `<p class="note">Connect attempts only: the monitor records no protocol, source address or outcome. Payload fields are shown as logged.</p>` + table(EV_HEAD, S.rows.map(evRow)); },
+  async network() {
+    const [pid, destination, port, family] = netInputs.map(id => $(id).value.trim());
+    const result = await api("network", {q: $("#q").value, pid, destination, port, family, limit: 300});
+    S.rows = result.rows;
+    const ranked = result.processes.map(p => [
+      `${p.comm ?? "Unknown"} (PID ${p.pid ?? "?"}${p.start_ns ? `, start ${p.start_ns}` : ", identity unknown"})`,
+      p.attempts,
+    ]);
+    $("#view").innerHTML = `<div class="card"><h2>Connect attempts by process</h2>${bars(ranked)}</div>
+      <p class="note">Showing ${S.rows.length} of ${result.total} matching observations. Connect attempts have unknown outcomes. Administrators manage restrictions with <code>bin/monitor network restrict</code>.</p>`
+      + table(NET_HEAD, S.rows.map(netRow)); },
   async files() { S.rows = await api("events", {q: $("#q").value, type: "FILE_OPEN", limit: 300});
     $("#view").innerHTML = `<div class="grid"><div class="card"><h2>Most opened paths (all loaded events)</h2>${bars(S.sum.top_paths)}</div></div><p class="note">Opens are attempts with unknown outcome. Paths are as the caller wrote them and may be relative or truncated.</p>` + table(EV_HEAD, S.rows.map(evRow)); },
   async alerts() { S.rows = await api("alerts", {q: $("#q").value, sev: $("#sev").value, limit: 300});
@@ -72,6 +97,7 @@ async function render() {
     const ok = !S.sum.files.events.error; $("#status").textContent = ok ? "live " + new Date().toLocaleTimeString() : "events log: " + S.sum.files.events.error; $("#status").className = "pill " + (ok ? "ok" : "bad");
     fill("#type", Object.keys(S.sum.types), "All event types"); fill("#sev", Object.keys(S.sum.severity).sort((a, b) => b.localeCompare(a)), "All severities");
     $("#type").hidden = !["events"].includes(S.tab); $("#sev").hidden = S.tab !== "alerts"; $("#q").hidden = ["overview", "quarantine"].includes(S.tab);
+    for (const id of netInputs) $(id).hidden = S.tab !== "network";
     await views[S.tab]();
   } catch (e) { $("#status").textContent = "error: " + e.message; $("#status").className = "pill bad"; }
 }
@@ -86,6 +112,6 @@ $("#view").onclick = async e => {
   if (a) { e.preventDefault(); const r = await api("events", {run: a.dataset.run, id: a.dataset.ev}); return show(r.length ? r[0].r : {note: "Evidence event not in the loaded window"}); }
   const tr = e.target.closest("tr[data-i]"); if (tr) { const x = S.rows[+tr.dataset.i]; show(x.r || x); }
 };
-let deb; for (const id of ["#q", "#type", "#sev"]) $(id).oninput = () => { clearTimeout(deb); deb = setTimeout(render, 250); };
+let deb; for (const id of ["#q", "#type", "#sev", ...netInputs]) $(id).oninput = () => { clearTimeout(deb); deb = setTimeout(render, 250); };
 $("#every").onchange = schedule; $("#close").onclick = () => $("#dlg").close();
 document.querySelector('[data-tab="overview"]').classList.add("on"); render(); schedule();

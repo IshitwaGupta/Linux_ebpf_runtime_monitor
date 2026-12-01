@@ -61,6 +61,9 @@ int main(void)
     assert(mon_rule_set_validate(rules, &error) == 0);
     const struct mon_rule *rate_rule = mon_rule_find_by_id(rules, "NETWORK_004");
     assert(rate_rule && rate_rule->conditions.connection_attempt_limit == 8);
+    assert(rate_rule->conditions.connection_exclude_loopback);
+    assert(!mon_rule_find_by_id(rules, "NETWORK_002")->enabled);
+    assert(!mon_rule_find_by_id(rules, "NETWORK_005")->enabled);
 
     char invalid_path[] = "/tmp/monitor-invalid-rule.XXXXXX";
     int fd = mkstemp(invalid_path);
@@ -83,10 +86,13 @@ int main(void)
     struct mon_event_processor *processor = mon_event_processor_create(processor_config);
     struct mon_rule_engine *engine = mon_rule_engine_create(rules, processor, 32);
     assert(processor && engine);
-    bool rate_alert = false, restricted_match = false, loopback_match = false;
+    bool rate_alert = false, restricted_match = false;
     for (mon_u64 i = 1; i <= 8; ++i) {
         struct mon_net_connect_event wire;
         make_connect(&wire, i * 1000000000, i == 1 ? 23 : 4444);
+        memset(wire.dst_addr, 0, sizeof(wire.dst_addr));
+        wire.dst_addr[0] = 198;
+        wire.dst_addr[1] = 18;
         struct mon_decoded_event decoded;
         assert(mon_decode_event(&wire, sizeof(wire), &decoded) == MON_DECODE_OK);
         struct mon_enriched_event snapshot;
@@ -97,11 +103,10 @@ int main(void)
         for (size_t m = 0; m < count; ++m) {
             if (!strcmp(matches[m]->id, "NETWORK_004")) rate_alert = (i == 8);
             if (!strcmp(matches[m]->id, "NETWORK_003") && i == 1) restricted_match = true;
-            if (!strcmp(matches[m]->id, "NETWORK_002")) loopback_match = true;
         }
         assert((i == 8) == rate_alert || i != 8);
     }
-    assert(rate_alert && restricted_match && loopback_match);
+    assert(rate_alert && restricted_match);
     struct mon_net_connect_event destination;
     make_connect(&destination, UINT64_C(9000000000), 443);
     destination.dst_addr[0] = 198;
@@ -118,7 +123,11 @@ int main(void)
     bool destination_match = false;
     for (size_t i = 0; i < count; ++i)
         if (!strcmp(matches[i]->id, "NETWORK_005")) destination_match = true;
-    assert(destination_match);
+    assert(!destination_match);
+    for (size_t i = 0; i < rules->count; ++i)
+        if (!strcmp(rules->rules[i].id, "NETWORK_005"))
+            rules->rules[i].enabled = true;
+    assert(mon_rule_matches_event(mon_rule_find_by_id(rules, "NETWORK_005"), &snapshot, NULL));
 
     struct mon_process_exec_event exec = {
         .hdr = {.schema_version = MON_SCHEMA_VERSION, .event_type = MON_EVENT_PROCESS_EXEC,
@@ -170,6 +179,23 @@ int main(void)
     for (size_t i = 0; i < count; ++i)
         if (!strcmp(matches[i]->id, "NETWORK_005")) destination_match = true;
     assert(destination_match);
+    for (mon_u64 i = 0; i < 12; ++i) {
+        struct mon_net_connect_event loopback;
+        make_connect(&loopback, UINT64_C(15000000000) + i, 443);
+        if (i % 3) {
+            loopback.family = MON_AF_INET6;
+            loopback.addr_len = 24;
+            memset(loopback.dst_addr, 0, sizeof(loopback.dst_addr));
+            loopback.dst_addr[15] = 1;
+            if (i % 3 == 2) {
+                loopback.dst_addr[10] = loopback.dst_addr[11] = 0xff;
+                loopback.dst_addr[12] = 127;
+            }
+        }
+        count = evaluate_wire(engine, processor, &loopback, sizeof(loopback), matches);
+        assert(!contains_rule(matches, count, "NETWORK_002"));
+        assert(!contains_rule(matches, count, "NETWORK_004"));
+    }
     mon_rule_engine_destroy(&engine);
     mon_event_processor_destroy(processor);
     mon_rule_set_destroy(rules);

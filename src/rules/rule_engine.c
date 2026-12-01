@@ -67,6 +67,17 @@ static struct rate_state *rate_slot(struct mon_rule_engine *engine, size_t rule_
     return oldest;
 }
 
+static bool is_loopback(const struct mon_net_connect_event *event)
+{
+    static const mon_u8 ipv6_loopback[16] = {[15] = 1};
+    static const mon_u8 mapped_prefix[12] = {[10] = 0xff, [11] = 0xff};
+    if (event->family == MON_AF_INET)
+        return event->dst_addr[0] == 127;
+    return event->family == MON_AF_INET6 &&
+           (!memcmp(event->dst_addr, ipv6_loopback, sizeof(ipv6_loopback)) ||
+            (!memcmp(event->dst_addr, mapped_prefix, sizeof(mapped_prefix)) && event->dst_addr[12] == 127));
+}
+
 static size_t rate_observe(struct mon_rule_engine *engine, size_t rule_index,
                            const struct mon_rule *rule, const struct mon_enriched_event *event)
 {
@@ -76,7 +87,8 @@ static size_t rate_observe(struct mon_rule_engine *engine, size_t rule_index,
         !event->event.header.pid || !event->event.header.start_time_ns ||
         event->event.header.start_time_ns > event->event.header.timestamp_ns ||
         event->process.subject.status == MON_PROCESS_STALE ||
-        event->event.wire.net.semantics != MON_NET_SEM_CONNECT_ATTEMPT)
+        event->event.wire.net.semantics != MON_NET_SEM_CONNECT_ATTEMPT ||
+        (rule->conditions.connection_exclude_loopback && is_loopback(&event->event.wire.net)))
         return 0;
     struct rate_state *state = rate_slot(engine, rule_index, event);
     mon_u64 timestamp = event->event.header.timestamp_ns;

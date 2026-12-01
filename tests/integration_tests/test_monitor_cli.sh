@@ -3,9 +3,11 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-cli=$root/bin/monitor
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p -- "$fixture/checkout/bin"
+cli=$fixture/checkout/bin/monitor
+cp -- "$root/bin/monitor" "$cli"
 
 fail() { printf 'CLI test: %s\n' "$*" >&2; exit 1; }
 
@@ -86,7 +88,15 @@ EOF
 cat >"$fixture/tools/nft" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_STATE/nft.calls"
-exit 0
+case "$*" in
+    '-a list table inet runtime_monitor_restrict') cat "$MOCK_STATE/nft.description" ;;
+    '-j -a list table inet runtime_monitor_restrict') cat "$MOCK_STATE/nft.json" ;;
+    '-j list tables') printf '%s\n' '{"nftables":[{"metainfo":{}}]}' ;;
+    '-f -') cat >"$MOCK_STATE/nft.batch" ;;
+    'delete rule inet runtime_monitor_restrict output handle 17'|'delete table inet handle 1')
+        printf '%s\n' "$*" >>"$MOCK_STATE/nft.mutations" ;;
+    *) exit 90 ;;
+esac
 EOF
 chmod +x -- "$MONITOR_DAEMON" "$fixture/tools/"*
 export PATH="$fixture/tools:$PATH"
@@ -117,6 +127,22 @@ printf '%s\n' --config "$config_file" --check-object >"$fixture/expected"
 cmp -- "$fixture/expected" "$fixture/daemon.args"
 expect_status 1 start --config "$fixture/missing"
 expect_status 2 start --config
+expect_status 2 start --dashboard-port 8766
+expect_status 2 start --dashboard --dashboard-port 0
+expect_status 2 start --dashboard --check-object
+expect_status 2 start --dashboard --log-dir "$fixture" --demo-root "$fixture"
+expect_status 2 start --dashboard
+if (( EUID != 0 )); then
+    expect_status 1 start --dashboard --log-dir "$fixture"
+    grep -q 'run dashboard startup with sudo' "$fixture/err"
+fi
+(
+    exec {checkout_lock}<"$fixture/checkout"
+    flock --nonblock "$checkout_lock"
+    expect_status 1 start
+    grep -q 'already running' "$fixture/err"
+    expect_status 1 start --background
+)
 export MOCK_DAEMON_EXIT=27
 expect_status 27 start
 unset MOCK_DAEMON_EXIT
@@ -142,6 +168,11 @@ expect_status 0 network --pid 44
 grep -q $'44\tcurl\tIPv6\t2001:db8::1\t443' "$fixture/out"
 expect_status 0 network --pid 45 --json
 [[ ! -s $fixture/out ]] || fail 'network PID filter returned a different process'
+expect_status 0 network --pid 44 --destination 2001:0db8::1 --port 00443 --family IPv6 --json
+jq -e '.destination_ip == "2001:db8::1"' "$fixture/out" >/dev/null
+expect_status 0 network --family IPv4 --json
+[[ ! -s $fixture/out ]] || fail 'network address-family filter returned a different family'
+expect_status 2 network --port 65536
 expect_status 2 network --pid invalid
 expect_status 0 network restrict add --destination 192.0.2.1 --port 443 --protocol tcp
 grep -q 'Plan only (no changes made)' "$fixture/out"
@@ -150,7 +181,47 @@ expect_status 2 network restrict add --destination '192.0.2.1;flush ruleset'
 expect_status 2 network restrict add --destination 192.0.2.256
 expect_status 2 network restrict add --destination 2001:db8::1/129
 expect_status 0 network restrict add --destination 2001:db8::1/64
-grep -q 'ip6 daddr 2001:db8::1/64' "$fixture/out"
+grep -q 'ip6 daddr 2001:db8::/64' "$fixture/out"
+expect_status 0 network restrict remove --handle 17
+grep -q 'delete rule inet runtime_monitor_restrict output handle 17' "$fixture/out"
+expect_status 2 network restrict remove --handle -5
+if (( EUID != 0 )); then
+    expect_status 1 network restrict remove --handle 17 --apply
+fi
+[[ ! -e $fixture/nft.calls ]] || fail 'unapproved control invoked nft'
+printf '%s\n' 'table inet runtime_monitor_restrict { # handle 1' \
+    '    comment "runtime-security-monitor"' '    # handle 17' '}' >"$fixture/nft.description"
+cat >"$fixture/nft.json" <<'JSON'
+{"nftables":[{"metainfo":{}},{"table":{"family":"inet","name":"runtime_monitor_restrict","handle":1}},
+ {"chain":{"family":"inet","table":"runtime_monitor_restrict","name":"output","type":"filter","hook":"output","prio":0,"policy":"accept"}},
+ {"rule":{"family":"inet","table":"runtime_monitor_restrict","chain":"output","comment":"runtime-monitor-managed","handle":17}}]}
+JSON
+expect_status 0 network restrict list
+grep -q '# handle 17' "$fixture/out"
+sed -i 's/runtime-monitor-managed/foreign-rule/' "$fixture/nft.json"
+expect_status 1 network restrict list
+grep -q 'unexpected restriction table' "$fixture/err"
+
+# Exercise approved operations only against the mock nft binary and fixture lock.
+sed -e "s/(( EUID == 0 )) || die 'applying a restriction requires an administrator-run CLI'/true/" \
+    -e 's|/run/runtime-monitor-network.lock|"$MOCK_STATE/network.lock"|' \
+    "$cli" >"$fixture/checkout/bin/monitor-net-mock"
+chmod +x -- "$fixture/checkout/bin/monitor-net-mock"
+(
+    cli=$fixture/checkout/bin/monitor-net-mock
+    expect_status 0 network restrict add --destination 192.0.2.5 --port 443 --protocol tcp --apply
+    grep -q '^create table inet runtime_monitor_restrict' "$fixture/nft.batch"
+    grep -q 'daddr 192.0.2.5 tcp dport 443' "$fixture/nft.batch"
+    expect_status 1 network restrict remove --handle 17 --apply
+    [[ ! -e $fixture/nft.mutations ]] || fail 'modified an unexpected table'
+    sed -i 's/foreign-rule/runtime-monitor-managed/' "$fixture/nft.json"
+    expect_status 1 network restrict remove --handle 42 --apply
+    grep -q 'no managed restriction' "$fixture/err"
+    expect_status 0 network restrict remove --handle 17 --apply
+    expect_status 0 network restrict clear --apply
+    grep -Fxq 'delete rule inet runtime_monitor_restrict output handle 17' "$fixture/nft.mutations"
+    grep -Fxq 'delete table inet handle 1' "$fixture/nft.mutations"
+)
 expect_status 0 network restrict clear
 grep -q 'Planned removal only' "$fixture/out"
 expect_status 0 alerts --follow
@@ -183,7 +254,8 @@ touch -- "$fixture/no-manager"
 expect_status 1 stop
 grep -q 'cannot query' "$fixture/err"
 rm -- "$fixture/no-manager"
-cp -- "$fixture/valid-unit" "$fixture/unit"
+sed 's/^Type=exec$/Type=notify/' "$fixture/valid-unit" >"$fixture/unit"
+expect_status 0 status
 expect_status 0 stop
 [[ $(wc -l <"$fixture/stopped") -eq 1 ]] || fail 'expected exactly one managed stop'
 expect_status 3 status

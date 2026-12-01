@@ -6,7 +6,13 @@ The existing `sys_enter_connect` eBPF hook records IPv4 and IPv6 destination add
 
 The daemon uses the existing decoder, process tracker, processor and collector. Network events are written through the existing event JSONL logger. The public [`network_activity.h`](../include/monitor/network_activity.h) API provides bounded recent activity records keyed by run ID and event ID. `mon_collector.network_activity` exposes the store during the daemon loop for admin and containment consumers. Its default daemon capacity is 4096 most recent decoded endpoint observations. Fields include PID, process generation when known, comm, executable when known, destination IP/port, address family, monotonic timestamp and attempt/outcome.
 
-The JSONL event record is the persistent history. `bin/monitor network` reads it, supports `--pid`, and emits either a table or newline-delimited JSON. Set `MONITOR_EVENTS_LOG` or pass `--file` to select a different event log; `jq` is required.
+The dashboard Network view shows PID, process, executable, destination address and port, address family, and observation outcome. Filter by PID, IPv4 or IPv6, port, or destination IP/CIDR. The ranking separates process generations by run, TGID and start time. Missing generations are shown as individual observations. Row details retain the underlying event.
+
+`bin/monitor network` offers composable `--pid`, `--destination IP`, `--port` and `--family` filters with text or `--json` output. It requires jq. Set `MONITOR_EVENTS_LOG` or use `--file` to read a different log, including the previous bounded event segment.
+
+```bash
+sudo bin/monitor network --file "$PWD/logs/live/events.jsonl" --pid 1234 --port 443 --family IPv4
+```
 
 ## Rule format
 
@@ -15,12 +21,12 @@ The daemon loads every `.yaml` and `.yml` file in `rules/` at startup. Use `--ru
 The network rules include:
 
 - `NETWORK_001`: configured unusual ports 4444 and 5555.
-- `NETWORK_002`: loopback destination.
+- `NETWORK_002`: optional loopback signal, disabled by default.
 - `NETWORK_003`: restricted service ports 23 and 2323.
-- `NETWORK_004`: eight connect attempts in 30 seconds per PID and known process generation.
-- `NETWORK_005`: example destination indicator CIDRs from documentation-only TEST-NET ranges. Replace these with reviewed local indicators.
+- `NETWORK_004`: LOW signal after eight non-loopback attempts in 30 seconds per known process generation.
+- `NETWORK_005`: disabled example destination CIDRs. Replace them with reviewed local indicators before enabling.
 
-Rate state is bounded to 4096 process/rule keys, with up to 64 recent attempt timestamps per key. A key's PID generation comes from the shared event ABI where valid. `connection_attempts.count` is limited to 64 and `within_seconds` to one day. The existing alert manager applies its bounded duplicate suppression before any alert is persisted or printed.
+Rate state is bounded to 4096 process/rule keys, with up to 64 recent attempt timestamps per key. A key's PID generation comes from the shared event ABI where valid. `connection_attempts.count` is limited to 64 and `within_seconds` to one day. The optional `connection_attempts.exclude_loopback` switch excludes IPv4, IPv6, and IPv4-mapped IPv6 loopback from rate scoring. All observed endpoints remain in telemetry. Local dashboard traffic and ordinary local services are common sources of loopback attempts. Browsers and service retries can also exceed the non-loopback rate threshold, so it carries LOW severity by default. Port rules represent local policy indicators. A matched port or address alone does not prove compromise. The fixture checks loopback suppression and destination example defaults. Live precision and recall remain unmeasured.
 
 Example configurable rule:
 
@@ -40,21 +46,23 @@ rules:
 
 ## Restriction controls
 
-Collection and detection remain observational. Restriction commands are separate and do nothing unless the administrator explicitly passes `--apply` while running the CLI as root. The CLI never invokes `sudo`. A restriction is an explicit nftables drop rule in the dedicated `inet runtime_monitor_restrict` output table. It is not inferred from a detector alert and does not alter other nftables tables or their policies. `network restrict clear --apply` deletes the dedicated table and reverses all restrictions in it. These rules are host-wide for the specified destination/port and are not per-process containment.
-
-Dry-run first:
+The dashboard is read-only. Administrators can plan a literal destination IP or CIDR restriction in the CLI, optionally scoped by TCP or UDP port. The `--apply` flag and root privileges authorize changes to the dedicated `inet runtime_monitor_restrict` output table. Controls apply to matching local output across processes. The per-process view is for observation and does not scope packet filtering by PID. The CLI checks the table marker, chain shape and ownership comments before changing existing rules. [nftables table and rule syntax](https://www.netfilter.org/projects/nftables/manpage.html)
 
 ```bash
 bin/monitor network restrict add --destination 203.0.113.7 --port 443 --protocol tcp
-```
-
-Only after administrator review, apply and later reverse:
-
-```bash
 sudo bin/monitor network restrict add --destination 203.0.113.7 --port 443 --protocol tcp --apply
 sudo bin/monitor network restrict list
-sudo bin/monitor network restrict clear --apply
 ```
+
+Copy the intended rule handle from the listing.
+
+```bash
+read -r -p 'Managed rule handle: ' handle
+bin/monitor network restrict remove --handle "$handle"
+sudo bin/monitor network restrict remove --handle "$handle" --apply
+```
+
+`network restrict clear --apply` removes the dedicated table and all its managed restrictions. Review the scope before authorizing any change. This workflow does not apply network controls based on alert scores.
 
 ## Native Ubuntu verification
 
@@ -77,4 +85,4 @@ sudo env MONITOR_EVENTS_LOG="$run_dir/logs/events.jsonl" bin/monitor network --j
 sudo env MONITOR_ALERTS_LOG="$run_dir/logs/alerts.jsonl" bin/monitor alerts
 ```
 
-Copy the printed `run_dir` path into the second terminal before running the inspection commands. The workload makes eight refused local connect attempts, so `NETWORK_002` and `NETWORK_004` should alert. Stop the foreground daemon with Ctrl+C. Events remain attempts with outcome `unknown` because the existing hook observes syscall entry. Each emitted alert should reference a persisted `NETWORK_CONNECT` event. The build/test commands also verify parser, evaluator, persistence, PID filtering, and restriction dry-run behavior without root.
+Copy the printed `run_dir` path into the second terminal before running the inspection commands. The workload makes eight refused local connect attempts. The default loopback and rate policies should retain the telemetry without producing a loopback or rate alert. Stop the foreground daemon with Ctrl+C. Events remain attempts with outcome `unknown` because the existing hook observes syscall entry. Network rule alerts reference a persisted `NETWORK_CONNECT` event. The build/test commands also verify parser, evaluator, persistence, PID filtering, and restriction dry-run behavior without root.

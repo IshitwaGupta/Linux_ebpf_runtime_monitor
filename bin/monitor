@@ -14,17 +14,19 @@ Usage: monitor COMMAND [OPTIONS]
   start            Run the daemon in the foreground. Ctrl+C stops it.
   start --background
                    Start a dedicated transient systemd service.
+  start --dashboard --log-dir PATH [--background] [--dashboard-port PORT]
+                   Start live capture and the password-protected loopback dashboard.
   stop             Stop this checkout's managed background service.
   status           Show managed background status and configured log paths.
   events [--follow] [--file PATH]
                    Read the event JSONL log.
   alerts [--follow] [--file PATH]
                    Read the alert JSONL log.
-  network [--pid TGID] [--json] [--file PATH]
+  network [--pid TGID] [--destination IP] [--port PORT] [--family IPv4|IPv6] [--json] [--file PATH]
                    View persisted IPv4/IPv6 connect attempts.
   network restrict add --destination IP [--port PORT --protocol tcp|udp] [--apply]
                    Plan or explicitly apply one scoped nftables restriction.
-  network restrict list | clear [--apply]
+  network restrict list | remove --handle N [--apply] | clear [--apply]
   containment status --alert ID [--log-dir DIR]
                    Show the journal state and current process observation.
   quarantine | release | terminate --alert ID [--log-dir DIR] --approve
@@ -93,7 +95,7 @@ read_service() {
         return 3
     fi
     [[ $load_state == loaded && $id == "$unit" && $description == "$identity" && \
-       $transient == yes && $type == exec && -n $active_state ]] ||
+       $transient == yes && ( $type == exec || $type == notify ) && -n $active_state ]] ||
         die "refusing to manage an unrecognized service: $unit"
     case $active_state in
         inactive|failed) return 3 ;;
@@ -102,17 +104,24 @@ read_service() {
 }
 
 start_daemon() {
-    local background=false check_object=false pid daemon
+    local background=false check_object=false dashboard=false demo=false scope=false
+    local pid daemon log_dir= port=8765 port_set=false service_type=exec kill_mode=control-group lock guard
     local -a args=()
     while (( $# )); do
         case $1 in
             --background) background=true; shift ;;
+            --dashboard) dashboard=true; shift ;;
+            --dashboard-port)
+                need_value "$@"
+                [[ $2 =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 >= 1024 && $2 <= 65535 )) ||
+                    usage_error '--dashboard-port must be between 1024 and 65535'
+                port=$2; port_set=true; shift 2 ;;
             --check-object) check_object=true; args+=("$1"); shift ;;
             --process-context|--verbose) args+=("$1"); shift ;;
             --scope)
                 need_value "$@"
                 [[ $2 == process || $2 == all ]] || usage_error '--scope must be process or all'
-                args+=("$1" "$2"); shift 2 ;;
+                scope=true; args+=("$1" "$2"); shift 2 ;;
             --object)
                 need_value "$@"
                 [[ -f $2 && -r $2 ]] || die "cannot read BPF object: $2"
@@ -120,6 +129,7 @@ start_daemon() {
             --log-dir|--demo-root)
                 need_value "$@"
                 [[ -d $2 ]] || die "not a directory: $2"
+                if [[ $1 == --log-dir ]]; then log_dir=$2; else demo=true; fi
                 args+=("$1" "$2"); shift 2 ;;
             --rules-dir)
                 need_value "$@"
@@ -145,17 +155,56 @@ start_daemon() {
     daemon=${MONITOR_DAEMON:-$root/build/runtime-monitor}
     [[ -f $daemon && -x $daemon ]] || die "daemon is not executable: $daemon (build it with make daemon)"
     [[ $daemon == /* ]] || daemon=$PWD/$daemon
+    local -a command=()
+    if $dashboard; then
+        ! $check_object && ! $demo || usage_error '--dashboard requires live monitoring'
+        [[ -n $log_dir ]] || usage_error '--dashboard requires --log-dir'
+        (( EUID == 0 )) && [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ ]] ||
+            die 'run dashboard startup with sudo from your ordinary administrator account'
+        $scope || args+=(--scope all)
+        [[ $log_dir == /* ]] || log_dir=$PWD/$log_dir
+        service_type=notify
+        kill_mode=mixed
+        local python
+        python=$(command -v python3) || die 'dashboard startup requires Python 3'
+        command=("$python" -I "$root/dashboard/supervise.py" "$SUDO_UID" "$port" "$log_dir"
+                 "$daemon" "${args[@]}")
+    else
+        ! $port_set || usage_error '--dashboard-port requires --dashboard'
+        if $check_object; then
+            exec "$daemon" "${args[@]}"
+        fi
+        lock=$(command -v flock) || die 'monitor startup requires flock'
+        command=("$lock" --nonblock --no-fork --conflict-exit-code 75 "$root" "$daemon" "${args[@]}")
+    fi
     if ! $background; then
-        exec "$daemon" "${args[@]}"
+        if ! $dashboard; then
+            exec {guard}<"$root" || die 'cannot open the checkout lock'
+            "$lock" --nonblock "$guard" || die 'a monitor is already running for this checkout'
+            exec "$daemon" "${args[@]}"
+        fi
+        exec "${command[@]}"
     fi
 
     manager_identity
     command -v systemd-run >/dev/null || die 'background start requires systemd-run'
+    local -a timeouts=()
+    if $dashboard; then
+        timeouts=(--property=TimeoutStartSec=15s --property=TimeoutStopSec=15s)
+    else
+        "$lock" --nonblock "$root" true || die 'a monitor is already running for this checkout'
+    fi
     systemd-run "$manager" --no-ask-password --quiet --collect --expand-environment=no --unit="$unit" \
-        --description="$identity" --service-type=exec --working-directory="$PWD" \
-        --property=KillMode=control-group -- "$daemon" "${args[@]}" ||
+        --description="$identity" --service-type="$service_type" --working-directory="$PWD" \
+        --property=KillMode="$kill_mode" "${timeouts[@]}" -- "${command[@]}" ||
         die 'background start failed; check systemd and daemon permissions'
-    printf 'Started %s. Check monitor status or the service journal for startup errors.\n' "$unit"
+    if $dashboard; then
+        printf 'Started %s with dashboard at http://127.0.0.1:%s\n' "$unit" "$port"
+        printf 'Live JSONL directory: %s\n' "$log_dir"
+        printf 'Dashboard username: monitor. Read its password with sudo cat -- %q\n' "$log_dir/dashboard-token"
+    else
+        printf 'Started %s. Check monitor status or the service journal for startup errors.\n' "$unit"
+    fi
 }
 
 read_log() {
@@ -176,123 +225,150 @@ read_log() {
     exec cat -- "$path"
 }
 
-valid_destination() {
-    local destination=$1 address=$1 prefix max octet value
-    if [[ $destination == */* ]]; then
-        address=${destination%/*}
-        prefix=${destination##*/}
-        [[ $prefix =~ ^[0-9]{1,3}$ ]] || return 1
-    else
-        prefix=
-    fi
-    if [[ $address == *:* ]]; then
-        max=128
-        [[ $address =~ ^[0-9a-fA-F:]+$ ]] || return 1
-        [[ $address != *:::* && $address != *::*::* ]] || return 1
-        local compressed=false expanded=$address
-        if [[ $address == *::* ]]; then compressed=true; expanded=${address/::/:EMPTY:}; fi
-        local -a groups=()
-        IFS=: read -r -a groups <<< "$expanded"
-        local group count=0
-        for group in "${groups[@]}"; do
-            [[ $group == EMPTY ]] && continue
-            [[ $group =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            ((count+=1))
-        done
-        if $compressed; then (( count < 8 )) || return 1; else (( count == 8 )) || return 1; fi
-    else
-        max=32
-        [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-        local -a octets=()
-        IFS=. read -r -a octets <<< "$address"
-        (( ${#octets[@]} == 4 )) || return 1
-        for octet in "${octets[@]}"; do
-            (( ${#octet} <= 3 )) || return 1
-            value=$((10#$octet)) 2>/dev/null || return 1
-            (( value <= 255 )) || return 1
-        done
-    fi
-    [[ -z $prefix ]] || (( 10#$prefix <= max ))
+canonical_destination() {
+    python3 -c '
+import ipaddress, socket, sys
+value = sys.argv[1]
+try:
+    if "%" in value or ("/" in value and not sys.argv[2]):
+        raise ValueError
+    address = ipaddress.ip_network(value, strict=False) if "/" in value else ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address):
+        print(socket.inet_ntop(socket.AF_INET6, address.packed))
+    else:
+        print(address)
+except ValueError:
+    sys.exit(1)
+' "$1" "${2:-}"
+}
+
+network_port() {
+    local value=$1
+    [[ $value =~ ^[0-9]{1,5}$ ]] && (( 10#$value <= 65535 )) || return 1
+    printf '%s\n' "$((10#$value))"
+}
+
+# The JSON schema does not guarantee table comments, so verify the displayed
+# table marker separately from the structured chain and rule ownership checks.
+owned_network_table() {
+    local marker='^[[:space:]]*comment[[:space:]]+"runtime-security-monitor"[[:space:]]*$'
+    description=$(nft -a list table inet runtime_monitor_restrict) ||
+        die 'cannot inspect the monitor restriction table'
+    [[ $(sed -n '2p' <<< "$description") =~ $marker ]] ||
+        die 'refusing to manage a table without the monitor ownership marker'
+    network_table=$(nft -j -a list table inet runtime_monitor_restrict) ||
+        die 'cannot inspect the monitor restriction rules'
+    jq -e '
+        .nftables as $entries |
+        ([$entries[] | select(.table)] | length == 1) and
+        ([$entries[] | select(.chain)] | length == 1) and
+        all($entries[];
+            if .table then .table.family == "inet" and .table.name == "runtime_monitor_restrict"
+            elif .chain then .chain.family == "inet" and .chain.table == "runtime_monitor_restrict"
+                and .chain.name == "output" and .chain.type == "filter" and .chain.hook == "output"
+                and .chain.prio == 0 and .chain.policy == "accept"
+            elif .rule then .rule.family == "inet" and .rule.table == "runtime_monitor_restrict"
+                and .rule.chain == "output" and .rule.comment == "runtime-monitor-managed"
+            else has("metainfo") end)
+    ' >/dev/null <<< "$network_table" || die 'refusing to manage an unexpected restriction table'
 }
 
 network_restrict() {
-    local action=${1:-} destination= port= protocol= apply=false
+    local action=${1:-} destination= port= protocol= handle= apply=false
+    local network_table= description= inventory= lock
     (( $# )) && shift
+    case $action in add|list|remove|clear) ;; *) usage_error 'network restrict expects add, list, remove, or clear' ;; esac
+    while (( $# )); do
+        case "$action:$1" in
+            add:--destination) need_value "$@"; destination=$2; shift 2 ;;
+            add:--port) need_value "$@"; port=$2; shift 2 ;;
+            add:--protocol) need_value "$@"; protocol=$2; shift 2 ;;
+            remove:--handle) need_value "$@"; handle=$2; shift 2 ;;
+            add:--apply|remove:--apply|clear:--apply) apply=true; shift ;;
+            *) usage_error "unknown restriction option: $1" ;;
+        esac
+    done
+    local -a rule=()
     case $action in
-        list)
-            (( $# == 0 )) || usage_error 'network restrict list takes no arguments'
-            command -v nft >/dev/null || die 'network restriction inspection requires nft'
-            nft list table inet runtime_monitor_restrict || die 'no runtime-monitor restriction table exists'
-            return ;;
         add)
-            while (( $# )); do
-                case $1 in
-                    --destination) need_value "$@"; destination=$2; shift 2 ;;
-                    --port) need_value "$@"; port=$2; shift 2 ;;
-                    --protocol) need_value "$@"; protocol=$2; shift 2 ;;
-                    --apply) apply=true; shift ;;
-                    *) usage_error "unknown restriction option: $1" ;;
-                esac
-            done
-            valid_destination "$destination" || usage_error '--destination must be a valid literal IP address or CIDR'
+            destination=$(canonical_destination "$destination" cidr) ||
+                usage_error '--destination must be a valid literal IP address or CIDR'
             if [[ -n $port ]]; then
-                [[ $port =~ ^[0-9]+$ ]] && (( 10#$port > 0 && 10#$port <= 65535 )) || usage_error '--port must be from 1 to 65535'
+                port=$(network_port "$port") && (( port > 0 )) ||
+                    usage_error '--port must be from 1 to 65535'
                 [[ $protocol == tcp || $protocol == udp ]] || usage_error '--port requires --protocol tcp or udp'
             elif [[ -n $protocol ]]; then
                 usage_error '--protocol requires --port'
             fi
-            if $apply; then
-                (( EUID == 0 )) || die 'applying a restriction requires an administrator-run CLI; no privilege escalation is performed'
-                command -v nft >/dev/null || die 'applying a restriction requires nft'
-            fi
             local family=ip
             [[ $destination == *:* ]] && family=ip6
-            local -a rule=(add rule inet runtime_monitor_restrict output "$family" daddr "$destination")
-            if [[ -n $port ]]; then rule+=("$protocol" dport "$((10#$port))"); fi
-            rule+=(counter drop comment runtime-monitor-managed)
-            if ! $apply; then
-                printf 'Plan only (no changes made): create the marked accepting output table/chain if absent, then run nft %s\n' "${rule[*]}"
-                printf 'Reverse all rules managed by this prototype with: bin/monitor network restrict clear --apply\n'
-                return
-            fi
-            local table_output
-            if table_output=$(nft list table inet runtime_monitor_restrict 2>/dev/null); then
-                [[ $table_output == *'comment "runtime-security-monitor"'* && $table_output == *'chain output'* &&
-                   $table_output == *'hook output'* && $table_output == *'policy accept'* ]] ||
-                    die 'refusing to modify a pre-existing table that does not match the monitor-owned output chain'
-                nft "${rule[@]}" || die 'nft rejected the restriction; existing host tables were not targeted'
-            else
-                {
-                    printf '%s\n' 'add table inet runtime_monitor_restrict { comment "runtime-security-monitor"; }'
-                    printf '%s\n' 'add chain inet runtime_monitor_restrict output { type filter hook output priority filter; policy accept; }'
-                    printf 'add rule inet runtime_monitor_restrict output %s daddr %s ' "$family" "$destination"
-                    if [[ -n $port ]]; then printf '%s dport %s ' "$protocol" "$((10#$port))"; fi
-                    printf '%s\n' 'counter drop comment "runtime-monitor-managed"'
-                } | nft -f - || die 'could not install the monitor-owned restriction table'
-            fi
-            printf 'Applied restriction in inet runtime_monitor_restrict. Clear that dedicated table to reverse it.\n'
+            rule=(add rule inet runtime_monitor_restrict output "$family" daddr "$destination")
+            [[ -z $port ]] || rule+=("$protocol" dport "$port")
+            rule+=(counter drop comment '"runtime-monitor-managed"')
             ;;
-        clear)
-            while (( $# )); do
-                case $1 in --apply) apply=true; shift ;; *) usage_error "unknown clear option: $1" ;; esac
-            done
-            $apply || { printf 'Planned removal only: nft delete table inet runtime_monitor_restrict\n'; return; }
-            (( EUID == 0 )) || die 'clearing restrictions requires an administrator-run CLI; no privilege escalation is performed'
-            command -v nft >/dev/null || die 'clearing restrictions requires nft'
-            local table_output
-            table_output=$(nft list table inet runtime_monitor_restrict 2>/dev/null) || die 'no monitor-owned restriction table exists'
-            [[ $table_output == *'comment "runtime-security-monitor"'* ]] ||
-                die 'refusing to delete a table without the monitor ownership marker'
-            nft delete table inet runtime_monitor_restrict || die 'could not remove monitor-owned restriction table'
-            printf 'Removed inet runtime_monitor_restrict; its restrictions are reversed.\n'
+        remove)
+            [[ $handle =~ ^[1-9][0-9]{0,19}$ ]] || usage_error 'remove requires a positive --handle from list'
+            rule=(delete rule inet runtime_monitor_restrict output handle "$handle")
             ;;
-        *) usage_error 'network restrict expects add, list, or clear' ;;
+        clear) rule=(delete table inet runtime_monitor_restrict) ;;
     esac
+    if [[ $action != list ]] && ! $apply; then
+        if [[ $action == clear ]]; then
+            printf 'Planned removal only: nft %s\n' "${rule[*]}"
+        else
+            printf 'Plan only (no changes made): nft %s\n' "${rule[*]}"
+        fi
+        printf 'Scope: local output for matching destinations, across processes.\n'
+        return
+    fi
+    if $apply; then
+        (( EUID == 0 )) || die 'applying a restriction requires an administrator-run CLI'
+    fi
+    command -v nft >/dev/null || die 'network restriction controls require nft'
+    command -v jq >/dev/null || die 'network restriction controls require jq'
+    if $apply; then
+        # /run is administrator-owned on the native host. Serialize this CLI's edits.
+        umask 077
+        exec {lock}>/run/runtime-monitor-network.lock || die 'cannot open network control lock'
+        flock -n "$lock" || die 'another network control operation is running'
+    fi
+    if [[ $action == add ]]; then
+        inventory=$(nft -j list tables) || die 'cannot query the nftables inventory'
+        if jq -e '.nftables | type == "array" and all(.[]; has("metainfo") or has("table"))' >/dev/null <<< "$inventory" &&
+            jq -e '.nftables | all(.[]; .table.family != "inet" or .table.name != "runtime_monitor_restrict")' >/dev/null <<< "$inventory"; then
+            {
+                printf '%s\n' 'create table inet runtime_monitor_restrict { comment "runtime-security-monitor"; }'
+                printf '%s\n' 'create chain inet runtime_monitor_restrict output { type filter hook output priority 0; policy accept; }'
+                printf '%s\n' "${rule[*]}"
+            } | nft -f - || die 'could not install the monitor-owned output restriction'
+            printf 'Applied restriction for %s. Use network restrict list to see its handle.\n' "$destination"
+            return
+        fi
+    fi
+
+    owned_network_table
+    if [[ $action == list ]]; then
+        printf '%s\n' "$description"
+        return
+    fi
+    if [[ $action == remove ]]; then
+        jq -e --arg handle "$handle" '
+            any(.nftables[] | .rule?; . != null and (.handle | tostring) == $handle)
+        ' >/dev/null <<< "$network_table" || die 'no managed restriction has that handle'
+    elif [[ $action == clear ]]; then
+        local table_handle
+        table_handle=$(jq -er '.nftables[] | .table? | select(.) | .handle | tostring' <<< "$network_table") ||
+            die 'cannot identify the monitor table handle'
+        [[ $table_handle =~ ^[1-9][0-9]{0,19}$ ]] || die 'invalid monitor table handle'
+        rule=(delete table inet handle "$table_handle")
+    fi
+    nft "${rule[@]}" || die 'nft rejected the restriction operation'
+    printf 'Network restriction %s completed.\n' "$action"
 }
 
 read_network() {
     if [[ ${1:-} == restrict ]]; then shift; network_restrict "$@"; return; fi
-    local path=$events_path pid=0 json=false
+    local path=$events_path pid=0 json=false destination= port=-1 family=
     while (( $# )); do
         case $1 in
             --file) need_value "$@"; path=$2; shift 2 ;;
@@ -303,6 +379,18 @@ read_network() {
                 [[ -n $pid && ${#pid} -le 10 ]] && (( 10#$pid <= 4294967295 )) ||
                     usage_error '--pid must be a positive 32-bit TGID'
                 shift 2 ;;
+            --destination)
+                need_value "$@"
+                destination=$(canonical_destination "$2") || usage_error '--destination must be a literal IP address'
+                shift 2 ;;
+            --port)
+                need_value "$@"
+                port=$(network_port "$2") || usage_error '--port must be between 0 and 65535'
+                shift 2 ;;
+            --family)
+                need_value "$@"
+                [[ $2 == IPv4 || $2 == IPv6 ]] || usage_error '--family must be IPv4 or IPv6'
+                family=$2; shift 2 ;;
             --json) json=true; shift ;;
             *) usage_error "unknown network option: $1" ;;
         esac
@@ -310,10 +398,25 @@ read_network() {
     [[ -f $path && -r $path ]] || die "cannot read JSONL log: $path (check --log-dir and reader permissions)"
     command -v jq >/dev/null || die 'network view requires jq'
     [[ $path == /* ]] || path=$PWD/$path
+    local filter='select(.event_type == "NETWORK_CONNECT" and
+        ($pid == 0 or .process.tgid == $pid) and
+        ($ip == "" or .payload.destination_address == $ip) and
+        ($port < 0 or .payload.destination_port == $port) and
+        ($af == "" or (.payload.address_family // .payload.family) == $af)) |
+      {run_id, event_id, timestamp_monotonic_ns, pid: .process.tgid,
+       process_start_ns: (.process.start_ns // null), process_name: (.process.comm // null),
+       executable: (.process.executable // null), destination_ip: (.payload.destination_address // null),
+       destination_port: (.payload.destination_port // null),
+       address_family: (.payload.address_family // .payload.family // null),
+       connection_phase: (.payload.connection_phase // .phase // "attempt"),
+       connection_outcome: (.payload.connection_outcome // .outcome // "unknown")}'
+    local -a query=(--argjson pid "$pid" --arg ip "$destination" --argjson port "$port" --arg af "$family")
     if $json; then
-        jq -c --argjson pid "$pid" 'select(.event_type == "NETWORK_CONNECT" and ($pid == 0 or .process.tgid == $pid)) | {run_id, event_id, timestamp_monotonic_ns, pid: .process.tgid, process_name: (.process.comm // null), executable: (.process.executable // null), destination_ip: (.payload.destination_address // null), destination_port: (.payload.destination_port // null), address_family: (.payload.address_family // .payload.family // null), connection_phase: (.payload.connection_phase // .phase // null), connection_outcome: (.payload.connection_outcome // .outcome // "unknown")}' -- "$path"
+        jq -c "${query[@]}" "$filter" -- "$path"
     else
-        jq -r --argjson pid "$pid" 'select(.event_type == "NETWORK_CONNECT" and ($pid == 0 or .process.tgid == $pid)) | [.timestamp_monotonic_ns, .process.tgid, (.process.comm // "?"), (.payload.address_family // .payload.family // "?"), (.payload.destination_address // "?"), (.payload.destination_port // "?"), (.payload.connection_phase // .phase // "attempt"), (.payload.connection_outcome // .outcome // "unknown")] | @tsv' -- "$path" |
+        jq -r "${query[@]}" "$filter"' | [.timestamp_monotonic_ns, .pid, (.process_name // "?"),
+            (.address_family // "?"), (.destination_ip // "?"), (.destination_port // "?"),
+            .connection_phase, .connection_outcome] | @tsv' -- "$path" |
             awk 'BEGIN { print "MONOTONIC_NS\tPID\tPROCESS\tFAMILY\tDESTINATION\tPORT\tPHASE\tOUTCOME" } { print }'
     fi
 }

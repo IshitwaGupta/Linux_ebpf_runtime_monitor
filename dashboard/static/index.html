@@ -13,6 +13,12 @@
     <input id="q" type="search" placeholder="Search current view" aria-label="Search">
     <select id="type" aria-label="Event type"><option value="">All event types</option></select>
     <select id="sev" aria-label="Severity"><option value="">All severities</option></select>
+    <input id="net-pid" type="search" inputmode="numeric" placeholder="PID" aria-label="Network process ID" hidden>
+    <input id="net-destination" type="search" placeholder="Destination IP or CIDR" aria-label="Network destination" hidden>
+    <input id="net-port" type="search" inputmode="numeric" placeholder="Port" aria-label="Network destination port" hidden>
+    <select id="net-family" aria-label="Network address family" hidden>
+      <option value="">All address families</option><option>IPv4</option><option>IPv6</option>
+    </select>
     <select id="every" aria-label="Refresh interval"><option value="2000">Refresh 2s</option><option value="5000" selected>Refresh 5s</option><option value="15000">Refresh 15s</option><option value="0">Paused</option></select>
     <span id="status" class="pill">connecting</span>
   </div>

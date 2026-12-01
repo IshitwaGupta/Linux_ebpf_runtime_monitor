@@ -18,12 +18,82 @@ struct mon_jsonl {
     uint64_t size;
     uint64_t limit;
     bool torn;
+    int retention_directory;
 };
 
 struct mon_log_outputs {
     struct mon_jsonl *events;
     struct mon_jsonl *alerts;
+    int directory;
 };
+
+static int sync_fd(int fd);
+
+static const char event_archive_pending[] = ".events.jsonl.1.tmp";
+
+static int remove_pending_archive(int directory)
+{
+    return unlinkat(directory, event_archive_pending, 0) < 0 && errno != ENOENT ? -errno : 0;
+}
+
+static int copy_segment(int source, int archive, uint64_t size)
+{
+    char buffer[16384];
+    uint64_t offset = 0;
+    while (offset < size) {
+        size_t available = size - offset < sizeof(buffer) ? (size_t)(size - offset) : sizeof(buffer);
+        ssize_t count = pread(source, buffer, available, (off_t)offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return count < 0 ? -errno : -EIO;
+        ssize_t written = 0;
+        while (written < count) {
+            ssize_t amount = write(archive, buffer + written, (size_t)(count - written));
+            if (amount < 0 && errno == EINTR)
+                continue;
+            if (amount <= 0)
+                return amount < 0 ? -errno : -EIO;
+            written += amount;
+        }
+        offset += (uint64_t)count;
+    }
+    return 0;
+}
+
+/* Preserve the active inode for readers holding a read-only descriptor. */
+static int roll_events(struct mon_jsonl *file)
+{
+    int directory = file->retention_directory;
+    int result = remove_pending_archive(directory);
+    if (result)
+        return result;
+    int archive = openat(directory, event_archive_pending, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (archive < 0)
+        return -errno;
+    result = copy_segment(file->fd, archive, file->size);
+    if (!result)
+        result = sync_fd(archive);
+    if (close(archive) < 0 && !result)
+        result = -errno;
+    if (!result && renameat(directory, event_archive_pending, directory, "events.jsonl.1") < 0)
+        result = -errno;
+    if (!result)
+        result = sync_fd(directory);
+    if (!result) {
+        int status;
+        do {
+            status = ftruncate(file->fd, 0);
+        } while (status < 0 && errno == EINTR);
+        if (status < 0)
+            result = -errno;
+        else
+            file->size = 0;
+    }
+    if (result)
+        (void)remove_pending_archive(directory);
+    return result;
+}
 
 int mon_log_add_run_id(struct mon_json_record *record, uint64_t run_id)
 {
@@ -90,6 +160,7 @@ static int open_at(struct mon_jsonl **out, int directory_fd, const char *path,
     }
     file->fd = fd;
     file->limit = max_file_bytes;
+    file->retention_directory = -1;
     *out = file;
     return 0;
 }
@@ -116,8 +187,13 @@ int mon_jsonl_append_counted(struct mon_jsonl *file, const struct mon_json_recor
     if (size >= MON_JSONL_MAX_LINE_BYTES)
         return -E2BIG;
     size_t line_size = size + 1;
-    if (line_size > file->limit - file->size)
-        return -EFBIG;
+    if (line_size > file->limit - file->size) {
+        if (line_size > file->limit || file->retention_directory < 0)
+            return -EFBIG;
+        result = roll_events(file);
+        if (result)
+            return result;
+    }
 
     char *line = malloc(line_size);
     if (!line)
@@ -278,24 +354,41 @@ static int open_outputs(struct mon_log_outputs *outputs, int directory_fd, uint6
     return result ? result : sync_fd(directory_fd);
 }
 
-int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory,
-                         uint64_t max_file_bytes)
+static int outputs_open(struct mon_log_outputs **out, const char *directory,
+                        uint64_t max_file_bytes, bool keep_event_archive)
 {
     if (!out || *out || !directory || !valid_limit(max_file_bytes))
         return -EINVAL;
     struct mon_log_outputs *outputs = calloc(1, sizeof(*outputs));
     if (!outputs)
         return -ENOMEM;
+    outputs->directory = -1;
     int directory_fd = mon_log_open_private_directory(directory);
     int result = directory_fd < 0 ? directory_fd : open_outputs(outputs, directory_fd, max_file_bytes);
-    if (directory_fd >= 0 && close(directory_fd) < 0 && !result)
+    if (!result && keep_event_archive)
+        result = remove_pending_archive(directory_fd);
+    if (!result && keep_event_archive) {
+        outputs->directory = directory_fd;
+        outputs->events->retention_directory = directory_fd;
+    } else if (directory_fd >= 0 && close(directory_fd) < 0 && !result) {
         result = -errno;
+    }
     if (result) {
         mon_log_outputs_close(&outputs);
         return result;
     }
     *out = outputs;
     return 0;
+}
+
+int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory, uint64_t max_file_bytes)
+{
+    return outputs_open(out, directory, max_file_bytes, false);
+}
+
+int mon_log_outputs_open_retained(struct mon_log_outputs **out, const char *directory, uint64_t max_file_bytes)
+{
+    return outputs_open(out, directory, max_file_bytes, true);
 }
 
 int mon_log_event(struct mon_log_outputs *outputs, const struct mon_json_record *record)
@@ -323,6 +416,8 @@ int mon_log_outputs_close(struct mon_log_outputs **outputs)
         return 0;
     int events = mon_jsonl_close(&(*outputs)->events);
     int alerts = mon_jsonl_close(&(*outputs)->alerts);
+    if ((*outputs)->directory >= 0 && close((*outputs)->directory) < 0 && !events && !alerts)
+        events = -errno;
     free(*outputs);
     *outputs = NULL;
     return events ? events : alerts;

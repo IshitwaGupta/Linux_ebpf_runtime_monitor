@@ -190,7 +190,7 @@ static int append_addresses(yaml_document_t *doc, yaml_node_t *node, struct mon_
 
 static int parse_rate(yaml_document_t *doc, yaml_node_t *node, struct mon_rule_conditions *c)
 {
-    static const char *const keys[] = {"count", "within_seconds"};
+    static const char *const keys[] = {"count", "within_seconds", "exclude_loopback"};
     if (mapping_keys_valid(doc, node, keys, sizeof(keys) / sizeof(keys[0]))) return -1;
     yaml_node_t *count_node = map_get(doc, node, "count");
     yaml_node_t *window_node = map_get(doc, node, "within_seconds");
@@ -200,6 +200,13 @@ static int parse_rate(yaml_document_t *doc, yaml_node_t *node, struct mon_rule_c
         return -1;
     c->connection_attempt_limit = (mon_u32)count;
     c->connection_window_ns = seconds * UINT64_C(1000000000);
+    yaml_node_t *exclude = map_get(doc, node, "exclude_loopback");
+    if (exclude) {
+        const char *value = scalar(doc, exclude);
+        if (!value || (strcmp(value, "true") && strcmp(value, "false")))
+            return -1;
+        c->connection_exclude_loopback = !strcmp(value, "true");
+    }
     c->present_mask |= MON_RULE_COND_NET_RATE;
     return 0;
 }

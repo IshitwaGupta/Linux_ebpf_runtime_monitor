@@ -288,6 +288,45 @@ static int event_and_alert_outputs(const char *directory, const char *event_path
     return 0;
 }
 
+static int event_retention(const char *directory, const char *event_path, const char *archive_path)
+{
+    CHECK(unlink(event_path) == 0);
+    struct mon_log_outputs *outputs = NULL;
+    struct mon_json_record *first = NULL, *second = NULL;
+    const char expected_first[] = "{\"schema_version\":1,\"event_id\":1}\n";
+    const char expected_second[] = "{\"schema_version\":1,\"event_id\":2}\n";
+    size_t cap = sizeof(expected_first) - 1;
+    CHECK(mon_log_outputs_open_retained(&outputs, directory, cap) == -EFBIG);
+    char alert_path[256];
+    snprintf(alert_path, sizeof(alert_path), "%s/alerts.jsonl", directory);
+    CHECK(unlink(alert_path) == 0);
+    CHECK(mon_log_outputs_open_retained(&outputs, directory, cap) == 0);
+    CHECK(mon_json_record_create(&first, 1) == 0 && mon_json_add_uint(first, "event_id", 1) == 0);
+    CHECK(mon_json_record_create(&second, 1) == 0 && mon_json_add_uint(second, "event_id", 2) == 0);
+    CHECK(mon_log_event(outputs, first) == 0 && mon_log_alert(outputs, first) == 0);
+    struct stat original, active;
+    int reader = open(event_path, O_RDONLY);
+    CHECK(reader >= 0 && fstat(reader, &original) == 0);
+    flush_error = true;
+    CHECK(mon_log_event(outputs, second) == -EIO);
+    flush_error = false;
+    CHECK(check_output(event_path, expected_first, 1) == 0);
+    CHECK(mon_log_event(outputs, second) == 0);
+    CHECK(mon_log_alert(outputs, second) == -EFBIG);
+    CHECK(check_output(alert_path, expected_first, 1) == 0);
+    CHECK(check_output(archive_path, expected_first, 1) == 0);
+    CHECK(stat(event_path, &active) == 0 && original.st_ino == active.st_ino);
+    char line[sizeof(expected_second)] = {0};
+    CHECK(pread(reader, line, cap, 0) == (ssize_t)cap && !strcmp(line, expected_second));
+    CHECK(close(reader) == 0);
+    CHECK(mon_log_event(outputs, first) == 0);
+    CHECK(check_output(archive_path, expected_second, 1) == 0);
+    CHECK(mon_log_outputs_close(&outputs) == 0);
+    mon_json_record_destroy(first);
+    mon_json_record_destroy(second);
+    return 0;
+}
+
 int main(void)
 {
     if (serialization() || nested_serialization())
@@ -298,13 +337,16 @@ int main(void)
     char alias[sizeof(directory) + sizeof("/alias")];
     char event_path[sizeof(directory) + sizeof("/events.jsonl")];
     char alert_path[sizeof(directory) + sizeof("/alerts.jsonl")];
+    char archive_path[sizeof(directory) + sizeof("/events.jsonl.1")];
     snprintf(path, sizeof(path), "%s/records.jsonl", directory);
     snprintf(alias, sizeof(alias), "%s/alias", directory);
     snprintf(event_path, sizeof(event_path), "%s/events.jsonl", directory);
     snprintf(alert_path, sizeof(alert_path), "%s/alerts.jsonl", directory);
+    snprintf(archive_path, sizeof(archive_path), "%s/events.jsonl.1", directory);
     int result = file_lifecycle(path) || unsafe_paths(path, alias) ||
-                 event_and_alert_outputs(directory, event_path, alert_path);
-    const char *paths[] = {alias, path, event_path, alert_path};
+                 event_and_alert_outputs(directory, event_path, alert_path) ||
+                 event_retention(directory, event_path, archive_path);
+    const char *paths[] = {alias, path, event_path, alert_path, archive_path};
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
         if (unlink(paths[i]) < 0 && errno != ENOENT)
             result = 1;

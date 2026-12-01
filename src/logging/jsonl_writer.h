@@ -37,6 +37,10 @@ int mon_jsonl_close(struct mon_jsonl **file);
  * Records remain caller-owned, and calls must be serialized. */
 int mon_log_outputs_open(struct mon_log_outputs **out, const char *directory,
                          uint64_t max_file_bytes);
+/* Archive one capped event segment in events.jsonl.1, then reuse the active
+ * inode. The alert and action sinks retain their existing policies. */
+int mon_log_outputs_open_retained(struct mon_log_outputs **out, const char *directory,
+                                  uint64_t max_file_bytes);
 int mon_log_event(struct mon_log_outputs *outputs, const struct mon_json_record *record);
 int mon_log_alert(struct mon_log_outputs *outputs, const struct mon_json_record *record);
 /* Both streams are attempted even after an error. The first error is returned. */

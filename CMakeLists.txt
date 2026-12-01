@@ -215,6 +215,13 @@ if(BUILD_TESTING)
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_tests/test_event_logging.py" $<TARGET_FILE:test_event_logging>)
     add_test(NAME interface_adapters COMMAND test_interface_adapters)
     add_test(NAME monitor_cli COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/test_monitor_cli.sh")
+    add_test(NAME managed_dashboard COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_managed_dashboard.py"
+             "${CMAKE_CURRENT_SOURCE_DIR}/dashboard")
+    set_tests_properties(managed_dashboard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 35)
+    add_test(NAME network_dashboard COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_tests/check_network_dashboard.py"
+             "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/server.py")
     add_executable(test_containment tests/unit_tests/test_containment.c)
     target_compile_options(test_containment PRIVATE -Wall -Wextra -Werror -pedantic-errors -UNDEBUG)
     target_link_libraries(test_containment PRIVATE monitor_containment monitor_logging)

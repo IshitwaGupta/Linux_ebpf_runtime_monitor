@@ -16,7 +16,7 @@ rules:
     description: Process attempted a connection to localhost
     event_type: NETWORK_CONNECT
     severity: LOW
-    enabled: true
+    enabled: false
     conditions:
       destination_address:
         - 127.0.0.1
@@ -36,14 +36,15 @@ rules:
 
   - id: NETWORK_004
     name: Excessive connection attempts
-    description: Process generated at least eight connect attempts within thirty seconds
+    description: Process generated at least eight non-loopback connect attempts within thirty seconds
     event_type: NETWORK_CONNECT
-    severity: MEDIUM
+    severity: LOW
     enabled: true
     conditions:
       connection_attempts:
         count: 8
         within_seconds: 30
+        exclude_loopback: true
     tags: [network, rate]
 
   # Example destination indicator ranges reserved for documentation/testing.
@@ -53,7 +54,7 @@ rules:
     description: Process attempted a connection to a configured destination indicator network
     event_type: NETWORK_CONNECT
     severity: HIGH
-    enabled: true
+    enabled: false
     conditions:
       destination_address:
         - 192.0.2.0/24

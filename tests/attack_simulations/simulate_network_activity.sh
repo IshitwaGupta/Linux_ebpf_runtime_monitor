@@ -16,5 +16,5 @@ if [[ $attempt_output == *"Connection refused"* ]]; then
     echo "Loopback returned connection refused as expected."
 fi
 
-echo "Expected: eight NETWORK_CONNECT attempts and NETWORK_004 after the eighth."
+echo "Expected: eight NETWORK_CONNECT attempts with no default loopback or rate alert."
 echo "The connect hook observes syscall entry, so the logged outcome remains unknown."

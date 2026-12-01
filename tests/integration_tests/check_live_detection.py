@@ -10,9 +10,9 @@ with tempfile.TemporaryDirectory(prefix="monitor-live-detection-") as temporary:
     events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
     alerts = [json.loads(line) for line in (directory / "alerts.jsonl").read_text().splitlines()]
     assert len(events) == 8
-    assert len(alerts) == 4, alerts
+    assert len(alerts) == 3, alerts
     rules = {alert["rules"][0]["id"]: alert for alert in alerts}
-    assert set(rules) == {"NETWORK_001", "NETWORK_002", "NETWORK_003", "NETWORK_004"}
+    assert set(rules) == {"NETWORK_001", "NETWORK_003", "NETWORK_004"}
     index = {(event["run_id"], event["event_id"]): event for event in events}
     for alert in alerts:
         assert alert["severity"] in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}

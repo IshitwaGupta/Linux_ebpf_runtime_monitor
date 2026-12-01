@@ -83,6 +83,7 @@ struct mon_rule_conditions {
     /* Per-process connect attempts required in the configured rolling window. */
     mon_u32 connection_attempt_limit;
     mon_u64 connection_window_ns;
+    bool connection_exclude_loopback;
 };
 
 struct mon_rule {

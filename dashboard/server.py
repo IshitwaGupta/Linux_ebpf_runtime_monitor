@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only, localhost-only, stdlib-only dashboard for the eBPF monitor JSONL logs."""
-import argparse, collections, json, os, sys, threading
+import argparse, base64, collections, hmac, ipaddress, json, os, sys, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -11,22 +11,31 @@ SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
 
 
 class Tail:
-    def __init__(s, path, maxlen):
-        s.path, s.recs = path, collections.deque(maxlen=maxlen)
+    def __init__(s, path, maxlen, fd=None):
+        s.path, s.fd, s.recs = path, fd, collections.deque(maxlen=maxlen)
         s.pos, s.ino, s.buf, s.bad, s.err, s.size, s.total = 0, None, b"", 0, None, 0, 0
+        s.first = None
+
+    def reset(s, inode):
+        s.ino, s.pos, s.buf, s.bad, s.total, s.first = inode, 0, b"", 0, 0, None
+        s.recs.clear()
 
     def poll(s):
         try:
-            st = os.stat(s.path)
+            st = os.stat(s.path) if s.fd is None else os.fstat(s.fd)
         except OSError as e:
             s.err = e.strerror
             return
-        if s.ino != st.st_ino or st.st_size < s.pos:  # rotated or truncated
-            s.ino, s.pos, s.buf, s.bad, s.total = st.st_ino, 0, b"", 0, 0
-            s.recs.clear()
         s.size = st.st_size
         try:
-            with open(s.path, "rb") as f:
+            with (open(s.path, "rb") if s.fd is None else os.fdopen(os.dup(s.fd), "rb")) as f:
+                st = os.fstat(f.fileno())
+                f.seek(0)
+                first = f.readline(65536)
+                if s.ino != st.st_ino or st.st_size < s.pos or (s.first and first != s.first):
+                    s.reset(st.st_ino)
+                if first.endswith(b"\n"):
+                    s.first = first
                 f.seek(s.pos)
                 while True:
                     data = f.read(4 << 20)
@@ -48,6 +57,9 @@ class Tail:
                             s.total += 1
                         else:
                             s.bad += 1
+                f.seek(0)
+                if s.first and f.readline(65536) != s.first:
+                    s.reset(st.st_ino)
             s.err = None
         except OSError as e:
             s.err = e.strerror
@@ -104,6 +116,55 @@ class Data:
             if len(out) >= lim: break
         return out
 
+    def network(s, a):
+        def numeric(key, low, high):
+            value = a.get(key)
+            if value is None:
+                return None
+            if not value.isascii() or not value.isdecimal() or not low <= int(value) <= high:
+                raise ValueError(f"Invalid {key}")
+            return int(value)
+
+        pid, port = numeric("pid", 1, 2**32 - 1), numeric("port", 0, 65535)
+        family = a.get("family")
+        if family not in (None, "IPv4", "IPv6"):
+            raise ValueError("Invalid address family")
+        destination = ipaddress.ip_network(a["destination"], strict=False) if "destination" in a else None
+        limit = numeric("limit", 1, 1000) or 200
+        q = a.get("q", "").lower()
+        rows, processes = [], {}
+        total = 0
+        for event in reversed(s.ev.recs):
+            if event.get("event_type") != "NETWORK_CONNECT":
+                continue
+            process = event.get("process") or {}
+            payload = event.get("payload") or {}
+            address = payload.get("destination_address")
+            af = payload.get("address_family") or payload.get("family")
+            if (pid is not None and process.get("tgid") != pid or
+                    port is not None and payload.get("destination_port") != port or
+                    family is not None and af != family or not s.hit(event, q)):
+                continue
+            if destination is not None:
+                try:
+                    if not address or ipaddress.ip_address(address) not in destination:
+                        continue
+                except ValueError:
+                    continue
+            total += 1
+            run, tgid, start = event.get("run_id"), process.get("tgid"), process.get("start_ns")
+            # Missing generations cannot safely be combined with other observations.
+            key = (run, tgid, start, event.get("event_id") if start is None else None)
+            entry = processes.setdefault(key, {
+                "run_id": run, "pid": tgid, "start_ns": str(start) if start is not None else None,
+                "comm": process.get("comm"), "attempts": 0,
+            })
+            entry["attempts"] += 1
+            if len(rows) < limit:
+                rows.append(s.ev_row(event))
+        ranked = sorted(processes.values(), key=lambda item: item["attempts"], reverse=True)
+        return {"rows": rows, "total": total, "processes": ranked[:10]}
+
     def alerts(s, a):
         sev, q, lim, out = a.get("sev"), a.get("q", "").lower(), min(int(a.get("limit", 200) or 200), 1000), []
         for r in reversed(s.al.recs):
@@ -153,10 +214,12 @@ class Data:
                 "runs": sorted({r.get("run_id") for r in s.ev.recs} | {r.get("run_id") for r in s.al.recs} - {None})[-5:]}
 
 
-def make_handler(data, allowed_hosts):
+def make_handler(data, allowed_hosts, token=None):
     static = {"/": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
               "/app.js": ("app.js", "application/javascript; charset=utf-8")}
-    api = {"/api/summary": lambda a: data.summary(), "/api/events": data.events, "/api/alerts": data.alerts, "/api/processes": data.processes}
+    api = {"/api/summary": lambda a: data.summary(), "/api/events": data.events, "/api/alerts": data.alerts,
+           "/api/processes": data.processes, "/api/network": data.network}
+    authorization = b"Basic " + base64.b64encode(f"monitor:{token}".encode()) if token else None
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -173,6 +236,14 @@ def make_handler(data, allowed_hosts):
         def do_GET(self):
             if self.headers.get("Host", "") not in allowed_hosts:  # blocks DNS-rebinding
                 return self.send(403, b"forbidden host", "text/plain")
+            if authorization is not None and not hmac.compare_digest(
+                    self.headers.get("Authorization", "").encode("latin-1"), authorization):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Runtime Security Monitor"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             u = urlparse(self.path)
             if u.path in static:
                 name, ct = static[u.path]
@@ -201,14 +272,22 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("DASH_PORT", "8765")))
     p.add_argument("--host", default="127.0.0.1", help="loopback only")
     p.add_argument("--max-records", type=int, default=50000, help="records kept in memory per file")
+    p.add_argument("--events-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--alerts-fd", type=int, help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.host not in ("127.0.0.1", "localhost"):
         sys.exit("refusing to bind to non-loopback address")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("warning: running as root is not required; consider an unprivileged user", file=sys.stderr)
-    data = Data(Tail(a.events, a.max_records), Tail(a.alerts, a.max_records))
+    token = os.environ.pop("MONITOR_DASHBOARD_TOKEN", None)
+    if a.events_fd is not None or a.alerts_fd is not None:
+        if a.events_fd is None or a.alerts_fd is None or not token or os.geteuid() == 0:
+            p.error("managed dashboard needs two log descriptors, a password and an ordinary user")
+        os.fstat(a.events_fd)
+        os.fstat(a.alerts_fd)
+    data = Data(Tail(a.events, a.max_records, a.events_fd), Tail(a.alerts, a.max_records, a.alerts_fd))
     hosts = {f"127.0.0.1:{a.port}", f"localhost:{a.port}"}
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts))
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(data, hosts, token))
     print(f"Dashboard: http://127.0.0.1:{a.port}\n events: {a.events}\n alerts: {a.alerts}\nCtrl+C to stop")
     try:
         srv.serve_forever()

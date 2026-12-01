@@ -14,7 +14,9 @@ Pass a maximum file size to `mon_jsonl_open`. Each successful append writes an o
 
 ## Rotation and retention
 
-Use a deployment-defined cap for each active file, for example 16 MiB. When an append would cross a stream's cap, it returns `-EFBIG` and leaves the file intact. Rotation is manual for the prototype. Stop the daemon so both handles are closed, rename each full file to a single owner-only archive in the same directory, and restart. Keep at most one archive per stream by expiring the previous archive before rotation. Surface errors to the operator and retain the unwritten record only according to the application's bounded retry policy. With two streams, two active files and two archives at 16 MiB each cap normal retained data at 64 MiB.
+The daemon caps active events at 16 MiB and retains one completed segment in `events.jsonl.1`. Before recycling the active file, it syncs and publishes the archive. The active inode stays open for the managed dashboard, which detects the new segment and follows it. The previous segment can be searched with `bin/monitor events --file DIR/events.jsonl.1` or `bin/monitor network --file DIR/events.jsonl.1`. A crash between publishing and recycling can leave the same segment in both files. Join or deduplicate records using the run ID and event ID. An archive write failure leaves the active evidence intact and surfaces an error.
+
+The automatic policy applies only to events. Alerts keep their existing 16 MiB hard cap and manual retention so alert IDs remain available to quarantine. Preserve active alert files and the action journal when investigating a hold. The steady event footprint is at most 32 MiB, with up to one additional 16 MiB temporary copy during a rollover. The action journal has its own policy. [Containment](containment.md)
 
 ## Structured alert records
 

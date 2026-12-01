@@ -74,7 +74,7 @@ int mon_prototype_output_open_daemon(struct mon_prototype_output *output,
         return -EIO;
 
     if (log_dir) {
-        result = mon_log_outputs_open(&output->logs, log_dir, config->logger.max_file_bytes);
+        result = mon_log_outputs_open_retained(&output->logs, log_dir, config->logger.max_file_bytes);
         if (!result && mon_containment_host_context(output->containment_boot_id) == 0 &&
             mon_process_clock_anchor(&output->containment_clock) != 0)
             output->containment_boot_id[0] = '\0';

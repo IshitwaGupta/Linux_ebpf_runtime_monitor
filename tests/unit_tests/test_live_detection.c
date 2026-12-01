@@ -96,7 +96,7 @@ int main(int argc, char **argv)
             .family = MON_AF_INET, .protocol = MON_PROTO_UNKNOWN,
             .dst_port = i == 1 ? 23 : 4444,
             .semantics = MON_NET_SEM_CONNECT_ATTEMPT, .addr_len = 16,
-            .dst_addr = {127, 0, 0, 1},
+            .dst_addr = {198, 18, 0, 1},
         };
         strcpy(event.hdr.comm, "curl");
         assert(mon_collector_record(&collector, &event, sizeof(event)) == 0);
