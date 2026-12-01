@@ -120,7 +120,9 @@ class DemoControl:
         self.cases[key] = (pid, ticks, fd, time.monotonic() + REVIEW_SECONDS, alert)
         # Exit 3 means a signal was accepted but verification or auditing
         # failed. Preserve that identity for recovery until the deadline.
-        if self.action("quarantine", key, 0) not in (0, 3):
+        if self.action("quarantine", key, 0) in (0, 3):
+            self.cases[key] = (pid, ticks, fd, time.monotonic() + REVIEW_SECONDS, alert)
+        else:
             self.drop(key)
 
     @staticmethod
@@ -136,9 +138,10 @@ class DemoControl:
 
     def pending(self):
         rows = []
+        now = time.monotonic()
         for pid, ticks, fd, until, alert in self.cases.values():
-            if self.stopped(pid, ticks, fd):
-                rows.append({"alert": alert, "state": "leader_stopped", "review_seconds": max(0, int(until - time.monotonic()))})
+            if now < until and self.stopped(pid, ticks, fd):
+                rows.append({"alert": alert, "state": "leader_stopped", "review_seconds": max(1, int(until - now))})
         return rows
 
     def request(self, req):
@@ -148,7 +151,7 @@ class DemoControl:
         if action not in ACTIONS or not isinstance(key, str) or not ALERT_ID.fullmatch(key):
             return {"error": "Invalid review action"}
         target = self.cases.get(key)
-        if not target or not self.stopped(*target[:3]):
+        if not target or time.monotonic() >= target[3] or not self.stopped(*target[:3]):
             return {"error": "This case is no longer held or was not designated"}
         if self.action(action, key, self.uid) != 0:
             return {"error": "Containment backend did not verify the requested outcome"}
@@ -185,8 +188,10 @@ class DemoControl:
             except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration,
                     subprocess.TimeoutExpired) as error:
                 print(f"Demonstration candidate skipped: {type(error).__name__}", flush=True)
-        for key, (_, _, _, until, _) in list(self.cases.items()):
-            if time.monotonic() >= until:
+        for key, (_, _, fd, until, _) in list(self.cases.items()):
+            if select.select([fd], [], [], 0)[0]:
+                self.drop(key)
+            elif time.monotonic() >= until:
                 self.release(key)
         if select.select([self.channel], [], [], 0)[0]:
             fd = self.channel.fileno()

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 
 backend, dashboard = sys.argv[1:]
@@ -28,7 +29,7 @@ HOST = "127.0.0.1:8765"
 
 
 def communicate(handler, *, action="release", key="0000000000000001:1", token="secret",
-                origin=True, confirmed=True):
+                origin=True, confirmed=True, get=None):
     headers = {"Content-Type": "application/json", "Host": HOST, "Connection": "close"}
     if token:
         headers["Authorization"] = "Basic " + base64.b64encode(f"monitor:{token}".encode()).decode()
@@ -38,7 +39,7 @@ def communicate(handler, *, action="release", key="0000000000000001:1", token="s
         headers["X-Monitor-Review"] = "confirm"
     body = json.dumps({"action": action, "alert_id": key})
     headers["Content-Length"] = str(len(body))
-    prefix = "POST /api/review HTTP/1.1\r\n"
+    prefix = f"GET {get} HTTP/1.1\r\n" if get else "POST /api/review HTTP/1.1\r\n"
     raw = prefix + "".join(f"{name}: {value}\r\n" for name, value in headers.items()) + "\r\n" + body
     output = bytearray()
 
@@ -132,6 +133,22 @@ with ExitStack() as stack:
         pending = data.review.request({"action": "pending"})["pending"]
         assert [row["alert"]["alert_id"] for row in pending] == [key]
         assert pending[0]["state"] == "leader_stopped" and pending[0]["review_seconds"] > 0
+        query = f"/api/review?run=0000000000000001&pid={child.pid}&start=1"
+        assert communicate(handler, get=query, token=None)[0] == 401
+        status, body = communicate(handler, get=query)
+        assert status == 200 and json.loads(body)["pending"][0]["alert"]["alert_id"] == key
+        status, body = communicate(handler, get=query.replace("start=1", "start=2"))
+        assert status == 200 and json.loads(body)["pending"] == []
+        # The live hold still resolves even when its alert has left the tail.
+        snapshot = {"run_id": "0000000000000001", "processes": [
+            {"tgid": child.pid, "start_ns": 1, "score": 100, "score_factors": []}
+        ]}
+        data.session = SimpleNamespace(risk=lambda: snapshot)
+        original_tail = data.al
+        data.al = server["Tail"](work / "empty-alerts.jsonl", 32)
+        status, body = communicate(handler, get="/api/threats")
+        assert status == 200 and json.loads(body)["rows"][0]["containment"] == "leader_stopped"
+        data.al = original_tail
         assert communicate(handler, key=key, token=None)[0] == 401
         assert communicate(handler, key=key, origin="http://example.invalid")[0] == 403
         assert communicate(handler, key=key, confirmed=False)[0] == 403
@@ -142,6 +159,8 @@ with ExitStack() as stack:
         assert communicate(handler, key=key)[0] == 200
         assert module["task_stat"](child.pid)[0] != "T"
         assert data.review.request({"action": "pending"}) == {"pending": []}
+        status, body = communicate(handler, get=f"/api/review?alert={key}")
+        assert status == 200 and json.loads(body)["pending"] == []
         write_alert(alert_path, child.pid, 6)
         victim = launch([str(stage), "combined"])
         key = write_alert(alert_path, victim.pid, 7)

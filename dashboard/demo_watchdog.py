@@ -31,6 +31,19 @@ def enter_launch_context(path, in_user_scope):
     return False
 
 
+def workload_command(path):
+    return ["/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all",
+            "--no-new-privs", "--", path, "combined"]
+
+
+def child_stopped(pid):
+    try:
+        info = (Path("/proc") / str(pid) / "stat").read_text()
+        return info.rsplit(")", 1)[1].split()[0] == "T"
+    except (OSError, IndexError):
+        return False
+
+
 def supervise(child, deadline, interrupted):
     try:
         fd = os.pidfd_open(child.pid)
@@ -39,11 +52,17 @@ def supervise(child, deadline, interrupted):
     try:
         done = select.poll()
         done.register(fd, select.POLLIN)
-        while not interrupted():
+        preserve_hold = False
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                print("Academic workload reached its lifetime limit.", file=sys.stderr)
                 break
+            if interrupted() and not preserve_hold:
+                if not child_stopped(child.pid):
+                    break
+                # A terminal signal must not dismiss a live administrator hold.
+                # After release, let the original workload finish normally.
+                preserve_hold = True
             if done.poll(min(250, max(1, int(remaining * 1000)))):
                 return child.wait()
         # SIGTERM alone remains pending while the workload is stopped.
@@ -72,7 +91,7 @@ def run(path, in_user_scope=False):
     # Install before spawning so an interruption during launch still cleans up.
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupt)
-    child = subprocess.Popen([path, "combined"], env={}, start_new_session=True)
+    child = subprocess.Popen(workload_command(path), env={}, start_new_session=True)
     return supervise(child, time.monotonic() + 175, lambda: interrupted)
 
 

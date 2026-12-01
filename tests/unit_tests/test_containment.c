@@ -35,6 +35,7 @@ int __wrap_mon_containment_admin_context(char boot[MON_BOOT_ID_BYTES])
 }
 
 static const char *fixture_cgroup;
+static const char *fixture_status;
 static bool deny_signal;
 
 int __real_openat(int directory, const char *name, int flags, ...);
@@ -42,11 +43,13 @@ int __real_mon_process_signal(const struct mon_process_handle *handle, int signa
 
 int __wrap_openat(int directory, const char *name, int flags, ...)
 {
-    if (fixture_cgroup && !strcmp(name, "cgroup")) {
+    const char *contents = !strcmp(name, "cgroup") ? fixture_cgroup :
+                           !strcmp(name, "status") ? fixture_status : NULL;
+    if (contents) {
         int pipefd[2];
         assert(pipe2(pipefd, O_CLOEXEC) == 0);
-        size_t size = strlen(fixture_cgroup);
-        assert(write(pipefd[1], fixture_cgroup, size) == (ssize_t)size);
+        size_t size = strlen(contents);
+        assert(write(pipefd[1], contents, size) == (ssize_t)size);
         assert(close(pipefd[1]) == 0);
         return pipefd[0];
     }
@@ -190,6 +193,12 @@ static int check_rejection_path(void)
     assert(waitpid(child, &status, WUNTRACED | WNOHANG) == 0);
 
     fixture_cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-demo.scope\n";
+    fixture_status = "Uid:\t1000 1000 1000 1000\nNSpid:\t12345\nTracerPid:\t0\n"
+                     "CapInh:\t0000000000000400\nCapPrm:\t0000000000000000\n"
+                     "CapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n";
+    assert(command("quarantine", directory, 1, true) == 1);
+    assert(waitpid(child, &status, WUNTRACED | WNOHANG) == 0);
+    fixture_status = NULL;
     deny_signal = true;
     assert(command("quarantine", directory, 1, true) == 1);
     assert(waitpid(child, &status, WUNTRACED | WNOHANG) == 0);
@@ -208,6 +217,8 @@ static int check_rejection_path(void)
     assert(audit && fgets(line, sizeof(line), audit));
     assert(strstr(line, "\"stage\":\"rejected\"") && strstr(line, "\"errno\":1") &&
            strstr(line, "\"failure_check\":\"protected_cgroup\""));
+    assert(fgets(line, sizeof(line), audit) && strstr(line, "\"stage\":\"rejected\"") &&
+           strstr(line, "\"errno\":1") && strstr(line, "\"failure_check\":\"target_capabilities\""));
     assert(fgets(line, sizeof(line), audit) && strstr(line, "\"stage\":\"intent\""));
     assert(fgets(line, sizeof(line), audit) && strstr(line, "\"stage\":\"failed\"") &&
            strstr(line, "\"errno\":1") && strstr(line, "\"failure_check\":\"pidfd_send_signal\""));

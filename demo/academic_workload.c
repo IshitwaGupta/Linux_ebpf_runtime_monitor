@@ -72,6 +72,8 @@ int main(int argc, char **argv)
     const struct sigaction action = {.sa_handler = resumed};
     if (combined && sigaction(SIGCONT, &action, NULL))
         return 1;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 1;
     alarm(190);
     printf("Disposable workload PID %ld (%s)\n", (long)getpid(), argv[1]);
     fflush(stdout);

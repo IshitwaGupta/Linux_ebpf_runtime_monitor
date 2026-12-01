@@ -186,6 +186,7 @@ class Data:
                    "severity": g(alert, "severity"), "score": g(alert, "score"),
                    "reason": g(alert, "explanation"), "alert_available": alert is not None,
                    "recorded_state": states.get(identity), "quarantine": quarantine,
+                   "quarantine_result": latest.get("quarantine"),
                    "release": latest.get("release"), "terminate": latest.get("terminate"),
                    "history_count": len(history)}
             if selected:
@@ -195,18 +196,33 @@ class Data:
         return {"rows": rows, "total": len(histories), "error": s.quarantine.err, "invalid": invalid,
                 "truncated": s.quarantine.total > len(s.quarantine.recs)}
 
+    @staticmethod
+    def review_generation(alert):
+        process = g(alert, "process")
+        return g(alert, "run_id"), g(process, "tgid"), g(process, "start_ns")
+
+    def review_status(s, a):
+        response = s.review.request({"action": "pending"}) if s.review else {}
+        pending = response.get("pending", [])
+        if a.get("alert"):
+            pending = [entry for entry in pending if entry["alert"]["alert_id"] == a["alert"]]
+        elif all(a.get(key) for key in ("run", "pid", "start")):
+            wanted = (a["run"], int(a["pid"]), int(a["start"]))
+            pending = [entry for entry in pending if s.review_generation(entry["alert"]) == wanted]
+        return {"pending": pending, "review_enabled": s.review is not None, "review_error": response.get("error")}
+
     def threats(s, a):
         snapshot = s.session.risk() if s.session else None
         run = g(snapshot, "run_id") or g(s.session.policy if s.session else None, "run_id")
-        review = s.review.request({"action": "pending"}) if s.review else {}
-        pending = review.get("pending", [])
+        review = s.review_status({})
+        pending = review["pending"]
         cases = s.containment({})["rows"]
         current = [row for row in s.al.recs if row.get("run_id") == run]
         generations = collections.defaultdict(list)
         for alert in current:
             process = alert.get("process") or {}
             generations[(process.get("tgid"), process.get("start_ns"))].append(alert)
-        watched = {pending_case["alert"]["alert_id"]: pending_case for pending_case in pending}
+        watched = {s.review_generation(entry["alert"]): entry for entry in pending}
         custody = {case["alert_id"]: case for case in reversed(cases)}
         rows = []
         evidence_keys = set()
@@ -221,17 +237,19 @@ class Data:
                     patterns.append(alert.get("correlation_pattern") or alert["correlation"])
                     evidence_ids.update(ref["event_id"] for ref in alert["evidence"])
             evidence_keys.update(evidence_ids)
-            case = next((watched[alert["alert_id"]] for alert in reversed(alerts)
-                         if alert["alert_id"] in watched), None)
+            case = watched.get((run, *key))
             recorded = next((custody[alert["alert_id"]] for alert in reversed(alerts)
                              if alert["alert_id"] in custody), None)
             scope = "leader_stopped" if case else g(recorded, "recorded_state")
+            outcome = g(recorded, "quarantine_result")
+            if scope in (None, "unmanaged") and g(outcome, "stage") in ("rejected", "failed"):
+                scope = "quarantine_" + outcome["stage"]
             rows.append(dict(row, containment=scope, patterns=list(dict.fromkeys(patterns)),
+                             review_start_ns=str(row["start_ns"]), containment_check=g(outcome, "failure_check") if not case else None,
                              evidence_ids=sorted(evidence_ids)))
         events = {record["event_id"]: s.ev_row(record) for record in s.ev.recs
                   if record.get("run_id") == run and record.get("event_id") in evidence_keys}
-        return {"live": snapshot is not None, "rows": rows, "events": events,
-                "pending": pending, "review_enabled": s.review is not None, "review_error": review.get("error")}
+        return {"live": snapshot is not None, "run_id": run, "rows": rows, "events": events, **review}
 
     def wall_ms(s, run, mono):
         o = s.off.get(run)
@@ -474,7 +492,7 @@ def make_handler(data, allowed_hosts, token=None):
               "/app.js": ("app.js", "application/javascript; charset=utf-8")}
     api = {"/api/summary": data.summary, "/api/events": data.events, "/api/alerts": data.alerts,
            "/api/processes": data.processes, "/api/network": data.network, "/api/sandbox": data.sandbox_sessions,
-           "/api/quarantine": data.containment, "/api/threats": data.threats,
+           "/api/quarantine": data.containment, "/api/threats": data.threats, "/api/review": data.review_status,
            "/api/health": lambda a: data.session.health() if data.session else {"mode": "logs", "status": "unverified"},
            "/api/rules": lambda a: {"policy": data.session.policy if data.session else None}}
     authorization = b"Basic " + base64.b64encode(f"monitor:{token}".encode()) if token else None
@@ -517,7 +535,7 @@ def make_handler(data, allowed_hosts, token=None):
                 a = {k: v[0] for k, v in parse_qs(u.query).items()}
                 try:
                     with LOCK:
-                        if u.path not in ("/api/health", "/api/rules"):
+                        if u.path not in ("/api/health", "/api/rules", "/api/review"):
                             data.refresh()
                         body = json.dumps(api[u.path](a), default=str).encode()
                 except Exception as e:  # keep serving on bad input

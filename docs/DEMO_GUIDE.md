@@ -22,13 +22,13 @@ bin/monitor-demo test combined
 
 The command prints the disposable workload's PID. With the default policy, the staged execution scores **25 (MEDIUM)**. The test-file attempt about four seconds later brings the process to **50 (HIGH)**. About four seconds after that, a real localhost connection completes `CORR_001` and reaches **100 (CRITICAL)**. The monitor records the critical alert, and the supervisor uses the containment backend to stop the same process. The dashboard lists the verified stop under **Pending administrator reviews**.
 
-Open the pending finding to see the evidence timeline, the rules that matched, and the score contributions. Choose an action and confirm it:
+Open the process in **Threat Monitor**, its pending finding, or its **Quarantine** case to see the investigation. The panel updates the live hold status every second and shows the time remaining. Choose an action and confirm it:
 
 - **Release** resumes the original process. The terminal prints its PID again when it receives `SIGCONT`, and the workload exits four seconds later.
 - **Keep Quarantined** records the decision and verifies the process is still stopped. You can return to the case before its review window ends.
 - **Terminate** ends the original process. The backend verifies exit through its pidfd, and the workload command exits with status 137.
 
-Run the same test command again after releasing or terminating a case to show the other disposition. Keep the dashboard and monitor open throughout. **Quarantine** shows the recorded decisions and their verified outcomes. The supervisor attempts release at the roughly 150-second hold deadline and at supervised shutdown. The terminal watchdog has its own 175-second limit for the original process.
+Run the same test command again after releasing or terminating a case to show the other disposition. Keep the dashboard and monitor open throughout. **Quarantine** shows the recorded decisions and their verified outcomes. The supervisor attempts release at the roughly 150-second hold deadline and at supervised shutdown. The terminal watchdog has its own 175-second limit for the original process. Closing that terminal during a verified stop leaves the hold available for review until release, termination, or the deadline.
 
 The academic policy adds three rules to a runtime copy of the shipped rules while the mode is enabled. Production starts without `--academic-demo` use their normal policy. A stop suspends the process. The separate sandbox runner provides namespace isolation for its bundled workloads. [Containment safeguards](containment.md#academic-demonstration-mode)
 
@@ -42,6 +42,8 @@ While the case is pending, use the PID printed in terminal 2 to confirm the lead
 read -r -p 'Workload PID: ' PID
 ps -o pid=,stat=,comm= -p "$PID"
 ```
+
+The combined launcher uses `setpriv` from util-linux to clear inherited and ambient capabilities before exec and to set `no_new_privs`. A capability-bearing task remains ineligible for automatic containment.
 
 For a rejected action, open its **Quarantine** journal entry and read **Failed check**. The new `failure_check` field distinguishes eligibility, procfs access and signal authorization. Older entries containing only `rejected` and `EPERM` establish a preflight failure but cannot identify the exact check.
 

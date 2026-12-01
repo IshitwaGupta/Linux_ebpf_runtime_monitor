@@ -23,6 +23,8 @@ The web server runs as the ordinary operator. The authenticated loopback review 
 
 The watchdog checks its launch cgroup before executing the combined workload. A terminal inside `system.slice` or `init.scope` would pass its cgroup membership to the child even if the child creates a new POSIX session. In that context the launcher asks the ordinary user's systemd manager to start a user scope and rechecks the cgroup there. If a suitable user scope is unavailable, launch the command from an ordinary login terminal. The root system service stays responsible for monitoring and the broker, and its dashboard remains unprivileged.
 
+The launcher clears inheritable and ambient capabilities and sets `no_new_privs` before executing the staged file. The backend requires empty inheritable, permitted, effective, and ambient capability sets. A verified stop stays reviewable if the launch terminal closes. The watchdog defers that cleanup until the hold clears or its outer deadline arrives.
+
 The static fixture has no arbitrary executable or file argument. It reads a harmless file installed by the supervisor and connects to a listener it owns on IPv4 loopback. Other processes may appear in the risk ranking. They are ineligible for this automatic action. Process suspension and the sandbox's namespace isolation remain separate workflows. [Professor demonstration](DEMO_GUIDE.md)
 
 ### Identity and eligibility
